@@ -318,6 +318,8 @@ public class MainActivity extends AppCompatActivity {
     private final Handler handler = new Handler(android.os.Looper.getMainLooper());
     private Toast activeToast;
     private Runnable restoreRunnable;
+    /** Delay of the currently scheduled return-to-ready, for interaction postponement. */
+    private long pendingStatusRestoreDelay;
     private Runnable autoCloseRunnable;
     private long autoCloseDeadlineUptime;
 
@@ -808,6 +810,7 @@ public class MainActivity extends AppCompatActivity {
         if (restoreRunnable != null) {
             handler.removeCallbacks(restoreRunnable);
         }
+        pendingStatusRestoreDelay = delayMs;
         restoreRunnable = () -> updateStatusDisplay();
         handler.postDelayed(restoreRunnable, delayMs);
     }
@@ -817,6 +820,7 @@ public class MainActivity extends AppCompatActivity {
             handler.removeCallbacks(restoreRunnable);
             restoreRunnable = null;
         }
+        pendingStatusRestoreDelay = 0;
     }
 
     private boolean scheduleAutoClose() {
@@ -857,6 +861,8 @@ public class MainActivity extends AppCompatActivity {
         if (getBleManager().isProcessing()) {
             tvStatusTitle.setText(R.string.ble_connecting);
             btnBleUnlock.setEnabled(false);
+            // Symmetry with attemptBleUnlock; a fresh instance normally has nothing pending.
+            cancelStatusRestore();
             startConnectingAnimation();
         }
     }
@@ -914,6 +920,10 @@ public class MainActivity extends AppCompatActivity {
         if (autoCloseRunnable != null) {
             cancelAutoClose(true);
         }
+        // Active reading postpones the return-to-ready instead of flipping the card mid-look.
+        if (restoreRunnable != null) {
+            scheduleStatusRestore(pendingStatusRestoreDelay);
+        }
     }
 
     private void attemptBleUnlock() {
@@ -932,6 +942,9 @@ public class MainActivity extends AppCompatActivity {
 
         tvStatusTitle.setText(R.string.ble_connecting);
         btnBleUnlock.setEnabled(false);
+        // Starting an attempt owns the status card, like the NFC path: a pending
+        // return-to-ready must not flip it back to ready mid-connect.
+        cancelStatusRestore();
         startConnectingAnimation();
 
         if (getBleManager().isProcessing()) return;
