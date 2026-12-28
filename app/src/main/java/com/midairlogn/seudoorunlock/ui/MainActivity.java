@@ -16,7 +16,6 @@ import android.content.pm.PackageManager;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.nfc.NfcAdapter;
-import android.nfc.Tag;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -1022,9 +1021,7 @@ public class MainActivity extends AppCompatActivity {
             || NfcAdapter.ACTION_TECH_DISCOVERED.equals(action)
             || NfcAdapter.ACTION_NDEF_DISCOVERED.equals(action)) {
 
-            Tag tag = androidx.core.content.IntentCompat.getParcelableExtra(
-                    intent, NfcAdapter.EXTRA_TAG, Tag.class);
-            if (tag == null) return;
+            if (!intent.hasExtra(NfcAdapter.EXTRA_TAG)) return;
 
             // The manager reports an accepted tag through onUnlockStarted(), which
             // switches to the NFC view and shows the in-progress state. Don't enable
@@ -1042,6 +1039,9 @@ public class MainActivity extends AppCompatActivity {
             selectedMethod = METHOD_NFC;
             updateTabSelection();
         }
+        // A tag tap takes the screen over: drop an in-flight BLE attempt so its late
+        // failure cannot replace the NFC outcome (the error state cancels auto-close).
+        getBleManager().cancel();
         // After the tab switch: its listener refreshes the status text.
         tvStatusTitle.setText(R.string.unlocking);
         tvStatusDetail.setText("");

@@ -191,6 +191,23 @@ public class BleUnlockManager {
         startScanAndConnect();
     }
 
+    /**
+     * Abandons the in-flight attempt without delivering a result. Used when a tag tap
+     * takes the screen over: a late BLE failure must not replace the NFC outcome (the
+     * error state would also cancel its auto-close). Runs the terminal teardown so this
+     * operation's fail()/complete() becomes a no-op and the flow thread is woken and
+     * gives up; a new unlock() can start immediately.
+     */
+    @SuppressLint("MissingPermission")
+    public void cancel() {
+        if (!isProcessing.get()) return;
+        if (!operationFinished.compareAndSet(false, true)) return;
+        isProcessing.set(false);
+        clearActivationState();
+        cleanupGatt();
+        Log.d(TAG, "BLE attempt cancelled");
+    }
+
     @SuppressLint("MissingPermission")
     private void connectToDevice(BluetoothDevice device, int deviceId) {
         connectToDevice(device, deviceId, false);
