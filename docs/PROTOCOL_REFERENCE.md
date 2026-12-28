@@ -262,7 +262,7 @@ POST https://pm.whxinna.com/webapi/users/register                # Register
 
 ```
 GET https://pm.whxinna.com/webapi/users/sendresetpwdSMS?phone=xxx   # Send SMS code
-POST https://pm.whxinna.com/webapi/oauth/pwd_reset                   # Reset
+GET https://pm.whxinna.com/webapi/users/resetpwd                    # Reset
 ```
 
 | Parameter | Description |
@@ -270,6 +270,12 @@ POST https://pm.whxinna.com/webapi/oauth/pwd_reset                   # Reset
 | `phone` | Phone number |
 | `code` | SMS verification code |
 | `newpwd` | New 6-digit password |
+
+> The SMS recovery flow uses `GET /webapi/users/resetpwd` (parameters `phone`, `code`,
+> `newpwd`), matching the official client's reset page. `/webapi/oauth/pwd_reset` belongs
+> to a different, already-signed-in identity-verification flow and is not used for SMS
+> recovery. The reset endpoint takes the password in HTTPS query parameters — clients
+> must never log the full request URL.
 
 ### 3.9 Bind Phone (Post-OAuth)
 
@@ -375,7 +381,7 @@ GET {server_addr}/webapi/v1/staff/door_lock/credentials
 
 If `device_id` is still unknown, the endpoint may be called without `device_id` to list this user's assigned door-lock credential rows.
 
-**Post-unlock re-sync**: after a BLE credential refresh (0x76/0x77), the app re-calls this endpoint in the background to keep the server-side chain key in sync with the lock. This call is the first one to fail when the cached `session_secret` has been invalidated (see §11).
+**Post-unlock re-sync**: after a BLE credential refresh (0x76/0x77), the app may re-call this endpoint in the background **for metadata only** (credential id, BLE address). The credential delivered by the lock is authoritative and is never overwritten with the server's copy — a re-read can race the server and regress to an older key, which would force another refresh on the next unlock.
 
 ### 4.3 NFC/BLE Digital Credential Activation
 
@@ -584,21 +590,26 @@ fun buildNfcCommand(deviceId: Int, credentialHex: String, projectId: Int): ByteA
 
 - **Use `enableReaderMode(FLAG_READER_NFC_A)`** — NOT `enableForegroundDispatch`
 - Send entire 40-byte frame via `NfcA.transceive()` in **one shot**
-- Lock returns **20-byte response** directly in the transceive return value
+- Lock answers directly in the transceive return value: a **20-byte result frame**, or a
+  **40-byte frame** on successful unlock (bytes 7..39 carry the rotated chain key, §6.5)
 - **Do NOT** use `0xA2` WRITE (page write) — the chip doesn't respond to it
-- Timeout: 1500ms, retries: 3
+- Reader-mode channel: timeout 1500 ms, up to 3 attempts per command
+- Intent-dispatch channel (§6.8): single fast attempt at 1200 ms, then recover on the
+  reader-mode channel
+- Pass `EXTRA_READER_PRESENCE_CHECK_DELAY = 1000` so presence checks do not disturb the
+  custom exchange while the lock acts
 
-### 6.5 NFC Response (20 bytes)
+### 6.5 NFC Response (20 or 40 bytes)
 
-```
-[0]     = 0xB1 (frame header)
-[1]     = commandId
-[2]     = payload length
-[3..]   = RC4 encrypted payload
-[last]  = CRC8
-```
+Frame length is `3 + payload_len + 1`:
+
+- **20 bytes** (`payload_len = 16`): result only — result code sits at offset 3 of the
+  decrypted payload
+- **40 bytes** (`payload_len = 36`): unlock/open frame — decrypted bytes 7..39 of the frame
+  (payload offset 4..36) carry the **rotated chain key** for result codes `0`/`23`/`27`
 
 **Parsing**:
+
 ```kotlin
 fun parseResponse(deviceId: Int, frame: ByteArray): DoorResponse {
     val commandId = frame[1] & 0xFF
@@ -610,6 +621,12 @@ fun parseResponse(deviceId: Int, frame: ByteArray): DoorResponse {
     return DoorResponse(commandId, payloadSize, resultCode, crcValid, ...)
 }
 ```
+
+> A frame may only be treated as success — and only its bytes 7..39 persisted as a
+> credential — when the CRC verifies **and** `commandId == 0x0D` **and** the result code
+> is one that is allowed to carry a key (`0`/`23`/`27`). Failure frames (`24`/`25` and
+> friends) and frames with a broken CRC must never have their payload bytes stored as a
+> credential, even when the CRC happens to verify.
 
 ### 6.6 Result Codes
 
@@ -635,13 +652,48 @@ fun parseResponse(deviceId: Int, frame: ByteArray): DoorResponse {
 | 27 | Need to update key | Yes (BLE + NFC) |
 | 255 | Unknown command | — |
 
-**Note**: Code 27 triggers the 0x76/0x77 BLE credential refetch flow. Code 24 only triggers server re-sync via `syncCredential` (NFC path); BLE does not handle code 24 with a refetch.
+**Note**: `24`, `25`, and `27` all mean the presented credential cannot open the door
+as-is. Clients handle all three in-session: for `27` prefer the chain key delivered
+inside the response frame (NFC) or the `0x76/0x77` refetch (BLE), falling back to an
+online refresh when that fails; for `24/25` refresh online and reject a server response
+identical to the credential the lock just rejected (a stale server copy would cause an
+in-place retry loop). The command is then re-sent within the same session — no second
+tap required.
 
 ### 6.7 NFC Credential Characteristics
 
-- **Static**: Response is only 20 bytes, cannot carry a 32-byte chainKey → credentials don't roll
 - **Deterministic**: Same `credential` always produces the same 40-byte command (no nonce)
-- **Expiration**: Server-side offline credential expiry → client detects code `24`/`27`, triggers re-sync via `syncCredential`
+- **Rolling**: On a successful unlock the response frame carries the rotated chain key
+  (§6.5) — clients must persist it, otherwise the next unlock reports `27`
+- **Rotation hand-over**: Result code `27` delivers the current chain key in the response
+  frame itself, so a retry needs no server round-trip
+- **Expiration**: Server-side offline credential expiry (`24`/`25`) → refresh the
+  credential online, then re-send within the same session
+
+### 6.8 Dispatch Channels & Recovery
+
+Two channels deliver tag events, and they behave differently:
+
+- **Intent dispatch** (app not in the foreground): the platform has already pre-read
+  NDEF and keeps presence checks running against the tag, and cold-start latency adds
+  up — the lock frequently does not answer custom commands on this channel. Resolve the
+  `device_id` from the intent's already-parsed contents (`EXTRA_NDEF_MESSAGES`, or the
+  intent URI) so the unlock command is the first command sent to the tag, give it a
+  single fast attempt (1200 ms), and treat any communication failure as recoverable.
+- **Reader mode** (`enableReaderMode(FLAG_READER_NFC_A | FLAG_READER_SKIP_NDEF_CHECK)`):
+  clean channel, the platform does not interfere. Full retry budget applies
+  (1500 ms × 3 per command) and presence checks are stretched to 1000 ms.
+
+**Recovery loop**: most NFC stacks do not re-report a tag that is already in the field,
+so merely enabling reader mode after an intent-channel failure waits forever. Toggle the
+reader off and on to force the stack to re-evaluate the tag still present — up to
+3 rounds (180 ms gap, 1 s discovery wait each) — then retry the attempt on the
+re-reported tag with the device id already known (no tag re-read). If no round produces
+the tag, surface "lift the phone and tap the lock again".
+
+**Preemption**: a newly arrived tag event always supersedes an in-flight attempt (the
+in-flight attempt verifies its operation generation at each checkpoint and gives itself
+up); tag events are never dropped by a busy gate.
 
 ---
 
@@ -888,19 +940,14 @@ android:name="android.permission.NFC" />
 
 <activity android:name="com.midairlogn.nfc.NfcPendingActivity" android:launchMode="singleInstance"
 android:theme="@style/ZhuLiLifeTheme.Transparent">
-<!-- NDEF Discovery (URL-based) -->
+<!-- NDEF Discovery: exact host only, so arbitrary NFC tags never launch the app -->
 <intent-filter>
     <action android:name="android.nfc.action.NDEF_DISCOVERED" />
     <category android:name="android.intent.category.DEFAULT" />
     <data android:host="uc-zhuli.whxinna.com" android:scheme="https" />
+    <data android:host="uc-zhuli.whxinna.com" android:scheme="http" />
 </intent-filter>
-<!-- TECH Discovery -->
-<intent-filter>
-    <action android:name="android.nfc.action.TECH_DISCOVERED" />
-</intent-filter>
-<meta-data android:name="android.nfc.action.TECH_DISCOVERED"
-    android:resource="@xml/nfc_tech_filter" />
-<!-- TAG Discovery (fallback) -->
+<!-- TAG Discovery (last-resort fallback if NDEF dispatch fails for the lock tag) -->
 <intent-filter>
     <action android:name="android.nfc.action.TAG_DISCOVERED" />
     <category android:name="android.intent.category.DEFAULT" />
@@ -908,18 +955,17 @@ android:theme="@style/ZhuLiLifeTheme.Transparent">
 </activity>
 ```
 
+> No `TECH_DISCOVERED` filter is registered: a broad tech list would offer the app for
+> every NFC tag on the device (transit cards, hotel keys, …), popping it to the
+> foreground for tags it cannot open.
+```
+
 ### 9.3 Supported NFC Tech Types
 
-From `nfc_tech_filter.xml`:
-- `android.nfc.tech.IsoDep`
-- `android.nfc.tech.NfcA`
-- `android.nfc.tech.NfcB`
-- `android.nfc.tech.NfcF`
-- `android.nfc.tech.NfcV`
-- `android.nfc.tech.Ndef`
-- `android.nfc.tech.NdefFormatable`
-- `android.nfc.tech.MifareClassic`
-- `android.nfc.tech.MifareUltralight`
+The original app shipped a broad `nfc_tech_filter.xml` (IsoDep, NfcA/B/F/V, Ndef,
+NdefFormatable, MifareClassic/Ultralight) because it also wrote arbitrary tags through
+the `zl.nfc` bridge. This client only opens door locks, so no tech filter is registered —
+see §9.2.
 
 ### 9.4 NFC Wake-up (App Not in Foreground)
 
