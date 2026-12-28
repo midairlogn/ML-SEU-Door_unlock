@@ -157,6 +157,14 @@ public class MainActivity extends AppCompatActivity {
 
     private final NfcUnlockManager.NfcCallback nfcCallback = new NfcUnlockManager.NfcCallback() {
         @Override
+        public void onUnlockStarted() {
+            // Reader mode is armed on every screen, so the tag may arrive while the
+            // Bluetooth tab is showing: bring the NFC view forward for the attempt.
+            if (isFinishing() || isDestroyed()) return;
+            beginNfcUnlock();
+        }
+
+        @Override
         public void onSuccess(DoorResponse response, boolean credentialRefreshed) {
             if (deferUnlockResult()) {
                 pendingUnlockResult = new PendingUnlockResult(RESULT_NFC_SUCCESS, response, null, credentialRefreshed);
@@ -206,6 +214,14 @@ public class MainActivity extends AppCompatActivity {
 
     private boolean deferUnlockResult() {
         return !isFinishing() && !isResumed;
+    }
+
+    /** Set by another screen that hands a tapped tag over; consumed in onResume. */
+    private static volatile boolean nfcTabRequested;
+
+    /** Another foreground screen saw a door tag: show the NFC view when this screen resumes. */
+    public static void requestNfcTabOnResume() {
+        nfcTabRequested = true;
     }
 
     private void handleNfcSuccess(DoorResponse response, boolean credentialRefreshed) {
@@ -388,8 +404,8 @@ public class MainActivity extends AppCompatActivity {
                     selectedMethod = METHOD_NFC;
                     enableNfcReaderModeIfIdle();
                 } else if (checkedId == R.id.btnTabBle) {
+                    // Reader mode stays armed: a tag tap jumps back to the NFC view.
                     selectedMethod = METHOD_BLE;
-                    getNfcManager().disableReaderMode(this);
                     // Bluetooth permissions are only needed when BLE is actually used;
                     // prompting at startup would pop a dialog over a tag interaction.
                     if (!hasAllPermissions()) requestPermissions();
@@ -446,8 +462,7 @@ public class MainActivity extends AppCompatActivity {
                     
                     runOnUiThread(() -> {
                         updateStatusDisplay();
-                        if (METHOD_NFC.equals(selectedMethod)
-                                && state == NfcAdapter.STATE_ON) {
+                        if (state == NfcAdapter.STATE_ON) {
                             enableNfcReaderModeIfIdle();
                         } else {
                             getNfcManager().disableReaderMode(MainActivity.this);
@@ -915,10 +930,24 @@ public class MainActivity extends AppCompatActivity {
         isResumed = true;
         getNfcManager().attachReaderHost(this);
         if (cache.hasSession()) {
+            if (nfcTabRequested) {
+                // A tag tapped on the settings screen: bring the NFC view forward before
+                // arming the reader, so the view is right even if the tag has left the field.
+                nfcTabRequested = false;
+                if (!METHOD_NFC.equals(selectedMethod)) {
+                    selectedMethod = METHOD_NFC;
+                    updateTabSelection();
+                }
+            }
             getNfcManager().setCallback(nfcCallback);
             getBleManager().setCallback(bleCallback);
             consumePendingUnlockResult();
             registerNfcStateReceiver();
+            if (getNfcManager().isProcessing()) {
+                // An attempt already in flight (tag intent handled before resume, or a
+                // rotation mid-unlock): make sure the NFC view and busy state show it.
+                beginNfcUnlock();
+            }
             enableNfcReaderModeIfIdle();
             if (autoCloseRunnable == null && !isBusy
                     && !getNfcManager().isProcessing() && !getBleManager().isProcessing()) {
@@ -997,24 +1026,27 @@ public class MainActivity extends AppCompatActivity {
                     intent, NfcAdapter.EXTRA_TAG, Tag.class);
             if (tag == null) return;
 
-            if (!METHOD_NFC.equals(selectedMethod)) {
-                selectedMethod = METHOD_NFC;
-                updateTabSelection();
-            }
-
-            tvStatusTitle.setText(R.string.unlocking);
-            tvStatusDetail.setText("");
-            startConnectingAnimation();
-
-            // Don't enable reader mode here; it resets the NFC controller and
-            // interrupts the NfcA session from the intent tag. Reader mode will
-            // be re-enabled after processing completes via setBusy(false). A newer
-            // tag event preempts the in-flight attempt instead of being dropped.
-            setBusy(true);
-            if (!getNfcManager().handleIntent(intent, nfcCallback)) {
-                setBusy(false);
-            }
+            // The manager reports an accepted tag through onUnlockStarted(), which
+            // switches to the NFC view and shows the in-progress state. Don't enable
+            // reader mode here; it resets the NFC controller and interrupts the NfcA
+            // session from the intent tag. Reader mode will be re-enabled after
+            // processing completes via setBusy(false). A newer tag event preempts the
+            // in-flight attempt instead of being dropped.
+            getNfcManager().handleIntent(intent, nfcCallback);
         }
+    }
+
+    /** Brings the NFC view forward (whatever tab is selected) and shows the in-progress state. */
+    private void beginNfcUnlock() {
+        if (!METHOD_NFC.equals(selectedMethod)) {
+            selectedMethod = METHOD_NFC;
+            updateTabSelection();
+        }
+        // After the tab switch: its listener refreshes the status text.
+        tvStatusTitle.setText(R.string.unlocking);
+        tvStatusDetail.setText("");
+        startConnectingAnimation();
+        setBusy(true);
     }
 
     private void setBusy(boolean busy) {
@@ -1022,11 +1054,14 @@ public class MainActivity extends AppCompatActivity {
         if (!busy) enableNfcReaderModeIfIdle();
     }
 
+    /**
+     * Reader mode is armed while this screen is resumed whatever tab is selected, so a
+     * tag tap opens the door from the Bluetooth tab too. The platform dispatcher (the
+     * unreliable channel) is then only needed when the app is not in the foreground.
+     */
     private void enableNfcReaderModeIfIdle() {
         if (!isResumed || isBusy || getNfcManager().isProcessing()) return;
-        if (METHOD_NFC.equals(selectedMethod)) {
-            enableNfcReaderMode();
-        }
+        enableNfcReaderMode();
     }
 
     private void enableNfcReaderMode() {

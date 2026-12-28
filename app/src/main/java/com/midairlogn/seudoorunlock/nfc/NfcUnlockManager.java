@@ -60,6 +60,11 @@ public class NfcUnlockManager {
     private static final int MAX_ACTIVATION_ROUNDS = 8;
 
     public interface NfcCallback {
+        /**
+         * On the main thread, once a tag was accepted and before its first command goes
+         * out. Lets the UI switch to the unlock state whatever screen it is showing.
+         */
+        void onUnlockStarted();
         void onSuccess(DoorResponse response, boolean credentialRefreshed);
         void onError(String message);
     }
@@ -200,17 +205,51 @@ public class NfcUnlockManager {
         }
     }
 
-    private void enableReaderModeNow(Activity activity) {
-        int flags = NfcAdapter.FLAG_READER_NFC_A
+    private static int readerModeFlags() {
+        return NfcAdapter.FLAG_READER_NFC_A
             | NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK
             | NfcAdapter.FLAG_READER_NO_PLATFORM_SOUNDS;
+    }
+
+    private static Bundle readerModeOptions() {
         Bundle options = new Bundle();
         // Presence checks probe the tag between commands and can disturb the custom
         // exchange while the lock acts; stretch the interval to leave the field alone.
         options.putInt(NfcAdapter.EXTRA_READER_PRESENCE_CHECK_DELAY,
             NfcOpenPolicy.PRESENCE_CHECK_DELAY_MS);
+        return options;
+    }
+
+    /**
+     * Arms the reader for a screen that must not run the unlock itself (Settings). The tag
+     * is only reported — on the main thread — so the screen can step aside: the main
+     * screen arms its own reader on resume and the stack re-reports the tag still in the
+     * field, the same re-report the recovery toggle relies on. Unlocking on the tag here
+     * would be pointless: the platform drops that tag connection when this screen pauses.
+     */
+    public void enableTagWatch(Activity activity, Runnable onTagDiscovered) {
+        if (nfcAdapter == null || !nfcAdapter.isEnabled()) return;
         try {
-            nfcAdapter.enableReaderMode(activity, this::onReaderModeTagDiscovered, flags, options);
+            nfcAdapter.enableReaderMode(activity, tag -> mainHandler.post(onTagDiscovered),
+                readerModeFlags(), readerModeOptions());
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Failed to arm the tag watch", e);
+        }
+    }
+
+    public void disableTagWatch(Activity activity) {
+        if (nfcAdapter == null) return;
+        try {
+            nfcAdapter.disableReaderMode(activity);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Failed to disarm the tag watch", e);
+        }
+    }
+
+    private void enableReaderModeNow(Activity activity) {
+        try {
+            nfcAdapter.enableReaderMode(activity, this::onReaderModeTagDiscovered,
+                readerModeFlags(), readerModeOptions());
             readerModeEnabled = true;
             Log.d(TAG, "Reader mode enabled");
         } catch (RuntimeException e) {
@@ -261,8 +300,27 @@ public class NfcUnlockManager {
         isProcessing.set(true);
         final AtomicBoolean opFinished = new AtomicBoolean(false);
 
+        notifyUnlockStarted(opId);
         executor.execute(() -> runTagPipeline(tag, preParsedDeviceId, source, opId, opFinished));
         return true;
+    }
+
+    /**
+     * Runs inline when the tag arrived through intent dispatch (main thread) and is
+     * posted otherwise (reader mode delivers on a binder thread). A superseded
+     * operation's notice is skipped; the superseding one carries its own.
+     */
+    private void notifyUnlockStarted(int opId) {
+        Runnable notice = () -> {
+            if (opId != lastOpId.get()) return;
+            NfcCallback callback = pendingCallback;
+            if (callback != null) callback.onUnlockStarted();
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            notice.run();
+        } else {
+            mainHandler.post(notice);
+        }
     }
 
     private void runTagPipeline(Tag tag, int preParsedDeviceId, NfcTagSource source,

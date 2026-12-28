@@ -15,6 +15,8 @@ import androidx.core.os.LocaleListCompat;
 import androidx.core.view.WindowCompat;
 
 import com.google.android.material.appbar.MaterialToolbar;
+import com.midairlogn.seudoorunlock.nfc.NfcUnlockManager;
+import com.midairlogn.seudoorunlock.ui.MainActivity;
 
 public class SettingsActivity extends AppCompatActivity {
 
@@ -34,6 +36,14 @@ public class SettingsActivity extends AppCompatActivity {
     private RadioGroup rgLanguage;
     private RadioGroup rgTheme;
     private MaterialSwitch swAutoClose;
+    private NfcUnlockManager nfcManager;
+
+    private NfcUnlockManager getNfcManager() {
+        if (nfcManager == null) {
+            nfcManager = UnlockManagerHolder.getInstance(this).nfcManager();
+        }
+        return nfcManager;
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -64,6 +74,24 @@ public class SettingsActivity extends AppCompatActivity {
         String infoText = "Version: v" + versionName + " | Author: <a href=\"https://github.com/midairlogn\">Midairlogn</a><br>" +
                 "<a href=\"https://github.com/midairlogn/ML-SEU-Door_unlock\">ML-SEU-Door_unlock</a> \u00A9 2026 | GPLv3 LICENSE";
         tvVersion.setText(Html.fromHtml(infoText, Html.FROM_HTML_MODE_LEGACY));
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // Reader mode only lives while the registering activity is resumed, so every
+        // in-app screen arms it. A door tag tapped here is handed to the main screen,
+        // whose own reader picks the tag up (still in the field) on resume.
+        getNfcManager().enableTagWatch(this, () -> {
+            MainActivity.requestNfcTabOnResume();
+            finish();
+        });
+    }
+
+    @Override
+    protected void onPause() {
+        getNfcManager().disableTagWatch(this);
+        super.onPause();
     }
 
     private void loadSettings() {
