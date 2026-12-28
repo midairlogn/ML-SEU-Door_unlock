@@ -215,6 +215,14 @@ public class BleUnlockManager {
 
     @SuppressLint("MissingPermission")
     private void connectToDevice(BluetoothDevice device, int deviceId, boolean allowScanFallback) {
+        if (!isProcessing.get()) {
+            // A late scan result or activation callback landing after cancel() or a
+            // delivered result must not resurrect the operation: this method resets
+            // operationFinished and re-arms the connect machinery, and the cancelled
+            // attempt's callback is still armed, so its eventual error would reach the UI.
+            Log.d(TAG, "Ignoring connect: attempt finished or cancelled");
+            return;
+        }
         targetDevice = device;
         activeDeviceId = deviceId;
         connectAttempt = 0;
@@ -513,6 +521,9 @@ public class BleUnlockManager {
     };
 
     private void startUnlockFlow() {
+        // The onDescriptorWrite post can land after cancel(): without a live attempt
+        // there is nothing to run (the GATT was closed), so don't start the executor task.
+        if (!isProcessing.get()) return;
         executor.execute(() -> {
             try {
                 unlockFlowStarted = true;
