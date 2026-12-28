@@ -58,6 +58,11 @@ public class BleUnlockManager {
     private static final int PRE_OPEN_DELAY_MS = 50;
     private static final int MAX_ACTIVATION_ROUNDS = 8;
 
+    // Lock result codes meaning the presented credential cannot open the door as-is.
+    private static final int RESULT_EXPIRED = 24;
+    private static final int RESULT_OFFLINE_EXHAUSTED = 25;
+    private static final int RESULT_NEED_KEY_UPDATE = 27;
+
     public interface BleCallback {
         void onSuccess(String message);
         void onActivationSuccess(String message);
@@ -504,66 +509,14 @@ public class BleUnlockManager {
                 String credentialHex = cache.getCredentialHex();
                 int projectId = getEffectiveProjectId();
 
-                // Step 1: Send 0x74 credential header
-                byte[] headerCmd = BleCommandBuilder.buildCredentialHeaderForDevice(deviceId, projectId, credentialHex);
-                byte[] headerResp = sendAndWaitForNotification(headerCmd);
-                if (headerResp == null) {
-                    fail("No response to credential header");
-                    return;
-                }
+                BleResponse openResponse = performOpenSequence(deviceId, projectId, credentialHex);
+                int resultCode = openResponse.getResultCode();
 
-                BleResponse headerResponse = BleCommandBuilder.parseResponse(deviceId, headerResp);
-                if (!isValidResponse(headerResponse, BleCommandBuilder.CMD_CREDENTIAL_HEADER, "Credential header")) {
-                    return;
-                }
-                if (headerResponse.getResultCode() != 0) {
-                    fail("Credential header rejected: " + headerResponse.getResultCode());
-                    return;
-                }
-
-                int ran = headerResponse.getRandom();
-                Log.d(TAG, "Got random: " + ran);
-
-                // Step 2: Send 0x75 credential packets
-                byte[][] packets = BleCommandBuilder.buildCredentialPackets(deviceId, ran, projectId, credentialHex);
-                for (int i = 0; i < packets.length; i++) {
-                    byte[] packetResp = sendAndWaitForNotification(packets[i]);
-                    if (packetResp == null) {
-                        fail("No response to credential packet " + (i + 1));
-                        return;
-                    }
-                    BleResponse packetResponse = BleCommandBuilder.parseResponse(deviceId, packetResp);
-                    if (!isValidResponse(packetResponse, BleCommandBuilder.CMD_CREDENTIAL_PACKET,
-                        "Credential packet " + (i + 1))) {
-                        return;
-                    }
-                    // 0x75 responses acknowledge the packet frame; plainData[0] is not a result code
-                    // and may echo the packet index (packet 2 can report 1).
-                    Log.d(TAG, "Credential packet " + (i + 1) + " ack=" + packetResponse.getResultCode());
-                    Thread.sleep(INTER_PACKET_DELAY_MS);
-                }
-
-                // Step 3: Wait before open door
-                Thread.sleep(PRE_OPEN_DELAY_MS);
-
-                // Step 4: Send 0x78 open door
-                byte[] openCmd = BleCommandBuilder.buildOpenDoor(deviceId);
-                byte[] openResp = sendAndWaitForNotification(openCmd);
-                if (openResp == null) {
-                    fail("No response to open door command");
-                    return;
-                }
-
-                BleResponse openResponse = BleCommandBuilder.parseResponse(deviceId, openResp);
-                if (!isValidResponse(openResponse, BleCommandBuilder.CMD_OPEN_DOOR, "Open door")) {
-                    return;
-                }
                 if (openResponse.isSuccess()) {
                     success("Door opened successfully");
-                } else if (openResponse.getResultCode() == 27) {
-                    // Credential expired, try refetch
-                    Log.d(TAG, "Credential expired, attempting refetch");
-                    handleCredentialRefetch(deviceId);
+                } else if (resultCode == RESULT_EXPIRED || resultCode == RESULT_OFFLINE_EXHAUSTED
+                        || resultCode == RESULT_NEED_KEY_UPDATE) {
+                    handleStaleCredential(deviceId, projectId, resultCode, credentialHex);
                 } else {
                     fail("Open door failed: " + openResponse.getErrorMessage());
                 }
@@ -575,142 +528,208 @@ public class BleUnlockManager {
         });
     }
 
-    private void handleCredentialRefetch(int deviceId) {
+    /**
+     * The lock rejected the presented credential (24 expired, 25 offline counter
+     * exhausted, 27 key rotation requested). Refresh the credential — preferring the
+     * lock-side refetch for 27, otherwise an online refresh — and retry the open
+     * sequence once. Exactly one refresh-and-retry happens per unlock.
+     */
+    private void handleStaleCredential(int deviceId, int projectId, int staleCode,
+                                       String attemptedCredential) {
+        Log.d(TAG, "Lock reported stale credential (code " + staleCode + "), refreshing");
         try {
-            byte[] refetchCmd = BleCommandBuilder.buildCredentialRefetch(deviceId, deviceId);
-            byte[] refetchResp = sendAndWaitForNotification(refetchCmd);
-
-            if (refetchResp == null) {
-                fail("No response to credential refetch");
-                return;
+            String refreshed = null;
+            if (staleCode == RESULT_NEED_KEY_UPDATE) {
+                try {
+                    refreshed = refetchCredentialFromLock(deviceId);
+                } catch (Exception lockErr) {
+                    Log.w(TAG, "Lock-side credential refetch failed, refreshing online", lockErr);
+                }
+            }
+            if (refreshed == null) {
+                refreshed = credentialApi.refreshCredentialSync(staleCode, attemptedCredential);
             }
 
-            BleResponse refetchResponse = BleCommandBuilder.parseResponse(deviceId, refetchResp);
-            if (!isValidResponse(refetchResponse, BleCommandBuilder.CMD_CREDENTIAL_REFETCH, "Credential refetch")) {
-                return;
-            }
-            if (!refetchResponse.isSuccess()) {
-                fail("Credential refetch rejected: " + refetchResponse.getResultCode());
-                return;
-            }
-
-            if (refetchResponse.plainData.length < 4) {
-                fail("Credential refetch response too short");
-                return;
-            }
-
-            int packetCount = refetchResponse.plainData[1] & 0xFF;
-            int credentialLength = ((refetchResponse.plainData[2] & 0xFF))
-                                 | ((refetchResponse.plainData[3] & 0xFF) << 8);
-            int expectedCrc = refetchResponse.plainData.length > 4 ? (refetchResponse.plainData[4] & 0xFF) : -1;
-
-            Log.d(TAG, "Refetch: packets=" + packetCount + " credLen=" + credentialLength + " expectedCrc=" + expectedCrc);
-
-            if (packetCount <= 0 || credentialLength <= 0) {
-                fail("Credential refetch returned invalid packet metadata");
-                return;
-            }
-
-            byte[][] chunks = new byte[packetCount][];
-            for (int i = 0; i < packetCount; i++) {
-                byte[] readCmd = BleCommandBuilder.buildReadPacket(deviceId, i);
-                byte[] readResp = sendAndWaitForNotification(readCmd);
-                if (readResp == null) {
-                    fail("No response to read packet " + i);
-                    return;
-                }
-                BleResponse readResponse = BleCommandBuilder.parseResponse(deviceId, readResp);
-                if (!isValidResponse(readResponse, BleCommandBuilder.CMD_READ_PACKET, "Read packet " + i)) {
-                    return;
-                }
-                if (readResponse.plainData.length <= 1) {
-                    fail("Read packet " + i + " response too short");
-                    return;
-                }
-                int packetIndex = readResponse.plainData[0] & 0xFF;
-                if (packetIndex >= packetCount) {
-                    fail("Read packet index out of range: " + packetIndex);
-                    return;
-                }
-                chunks[packetIndex] = Arrays.copyOfRange(readResponse.plainData, 1, readResponse.plainData.length);
-            }
-
-            byte[] credentialBytes = new byte[0];
-            for (int i = 0; i < packetCount; i++) {
-                if (chunks[i] == null) {
-                    fail("Missing credential packet " + i);
-                    return;
-                }
-                byte[] newCred = new byte[credentialBytes.length + chunks[i].length];
-                System.arraycopy(credentialBytes, 0, newCred, 0, credentialBytes.length);
-                System.arraycopy(chunks[i], 0, newCred, credentialBytes.length, chunks[i].length);
-                credentialBytes = newCred;
-            }
-
-            if (credentialLength > 0 && credentialBytes.length >= credentialLength) {
-                byte[] trimmed = new byte[credentialLength];
-                System.arraycopy(credentialBytes, 0, trimmed, 0, credentialLength);
-                credentialBytes = trimmed;
-            }
-
-            if (expectedCrc >= 0) {
-                int actualCrc = com.midairlogn.seudoorunlock.crypto.CRC8.compute(credentialBytes);
-                if (actualCrc != expectedCrc) {
-                    Log.w(TAG, "Credential CRC mismatch: expected=" + expectedCrc + " actual=" + actualCrc);
-                    fail("Credential CRC verification failed");
-                    return;
-                }
-                Log.d(TAG, "Credential CRC verified OK");
-            }
-
-            String hex = CryptoUtils.bytesToHex(credentialBytes).toUpperCase(Locale.ROOT);
-            if (!hex.matches("^[0-9A-F]{64}$")) {
-                fail("Door lock returned invalid refreshed credential");
-                return;
-            }
-            cache.saveDoorLock(deviceId, cache.getBleMac(), hex, cache.getCredentialId());
-
-            // Re-sync with server in background
-            credentialApi.syncCredential(cache.getCredentialId(), new CredentialApi.SyncCallback() {
-                @Override public void onSuccess(com.midairlogn.seudoorunlock.model.DoorLockInfo info) {
-                    Log.d(TAG, "Server credential re-synced after BLE refresh");
-                }
-                @Override public void onError(String message) {
-                    Log.w(TAG, "Server credential re-sync failed: " + message);
-                }
-            });
-
-            byte[] openCmd = BleCommandBuilder.buildOpenDoor(deviceId);
-            byte[] openResp = sendAndWaitForNotification(openCmd);
-            if (openResp != null) {
-                BleResponse openResponse = BleCommandBuilder.parseResponse(deviceId, openResp);
-                if (!isValidResponse(openResponse, BleCommandBuilder.CMD_OPEN_DOOR, "Open door after refresh")) {
-                    return;
-                }
-                if (openResponse.isSuccess()) {
-                    success("Door opened (after credential refresh)");
-                } else {
-                    fail("Open door failed after refresh: " + openResponse.getErrorMessage());
-                }
+            BleResponse retry = performOpenSequence(deviceId, projectId, refreshed);
+            if (retry.isSuccess()) {
+                success("Door opened (after credential refresh)");
             } else {
-                fail("No response after credential refresh");
+                fail("Open door failed after refresh: " + retry.getErrorMessage());
             }
-
         } catch (Exception e) {
-            fail("Credential refetch error: " + e.getMessage());
+            Log.e(TAG, "Credential refresh failed", e);
+            fail("Credential refresh failed: " + e.getMessage());
         }
     }
 
-    private boolean isValidResponse(BleResponse response, int expectedCommand, String stage) {
+    /** One full credential upload + open-door exchange; returns the open-door response. */
+    private BleResponse performOpenSequence(int deviceId, int projectId, String credentialHex)
+            throws Exception {
+        // Step 1: Send 0x74 credential header
+        byte[] headerCmd = BleCommandBuilder.buildCredentialHeaderForDevice(deviceId, projectId, credentialHex);
+        byte[] headerResp = sendAndWaitForNotification(headerCmd);
+        if (headerResp == null) {
+            throw new BleProtocolException("No response to credential header");
+        }
+
+        BleResponse headerResponse = BleCommandBuilder.parseResponse(deviceId, headerResp);
+        String headerProblem = responseProblem(headerResponse, BleCommandBuilder.CMD_CREDENTIAL_HEADER,
+            "Credential header");
+        if (headerProblem != null) {
+            throw new BleProtocolException(headerProblem);
+        }
+        if (headerResponse.getResultCode() != 0) {
+            throw new BleProtocolException("Credential header rejected: " + headerResponse.getResultCode());
+        }
+
+        int ran = headerResponse.getRandom();
+        Log.d(TAG, "Got random: " + ran);
+
+        // Step 2: Send 0x75 credential packets
+        byte[][] packets = BleCommandBuilder.buildCredentialPackets(deviceId, ran, projectId, credentialHex);
+        for (int i = 0; i < packets.length; i++) {
+            byte[] packetResp = sendAndWaitForNotification(packets[i]);
+            if (packetResp == null) {
+                throw new BleProtocolException("No response to credential packet " + (i + 1));
+            }
+            BleResponse packetResponse = BleCommandBuilder.parseResponse(deviceId, packetResp);
+            String packetProblem = responseProblem(packetResponse, BleCommandBuilder.CMD_CREDENTIAL_PACKET,
+                "Credential packet " + (i + 1));
+            if (packetProblem != null) {
+                throw new BleProtocolException(packetProblem);
+            }
+            // 0x75 responses acknowledge the packet frame; plainData[0] is not a result code
+            // and may echo the packet index (packet 2 can report 1).
+            Log.d(TAG, "Credential packet " + (i + 1) + " ack=" + packetResponse.getResultCode());
+            Thread.sleep(INTER_PACKET_DELAY_MS);
+        }
+
+        // Step 3: Wait before open door
+        Thread.sleep(PRE_OPEN_DELAY_MS);
+
+        // Step 4: Send 0x78 open door
+        byte[] openCmd = BleCommandBuilder.buildOpenDoor(deviceId);
+        byte[] openResp = sendAndWaitForNotification(openCmd);
+        if (openResp == null) {
+            throw new BleProtocolException("No response to open door command");
+        }
+
+        BleResponse openResponse = BleCommandBuilder.parseResponse(deviceId, openResp);
+        String openProblem = responseProblem(openResponse, BleCommandBuilder.CMD_OPEN_DOOR, "Open door");
+        if (openProblem != null) {
+            throw new BleProtocolException(openProblem);
+        }
+        return openResponse;
+    }
+
+    /**
+     * Lock-side credential rotation read (0x76 request / 0x77 packet reads). Returns
+     * the new 64-hex credential and persists it locally.
+     */
+    private String refetchCredentialFromLock(int deviceId) throws Exception {
+        byte[] refetchCmd = BleCommandBuilder.buildCredentialRefetch(deviceId, deviceId);
+        byte[] refetchResp = sendAndWaitForNotification(refetchCmd);
+
+        if (refetchResp == null) {
+            throw new BleProtocolException("No response to credential refetch");
+        }
+
+        BleResponse refetchResponse = BleCommandBuilder.parseResponse(deviceId, refetchResp);
+        String problem = responseProblem(refetchResponse, BleCommandBuilder.CMD_CREDENTIAL_REFETCH,
+            "Credential refetch");
+        if (problem != null) {
+            throw new BleProtocolException(problem);
+        }
+        if (!refetchResponse.isSuccess()) {
+            throw new BleProtocolException("Credential refetch rejected: " + refetchResponse.getResultCode());
+        }
+
+        if (refetchResponse.plainData.length < 4) {
+            throw new BleProtocolException("Credential refetch response too short");
+        }
+
+        int packetCount = refetchResponse.plainData[1] & 0xFF;
+        int credentialLength = ((refetchResponse.plainData[2] & 0xFF))
+                             | ((refetchResponse.plainData[3] & 0xFF) << 8);
+        int expectedCrc = refetchResponse.plainData.length > 4 ? (refetchResponse.plainData[4] & 0xFF) : -1;
+
+        Log.d(TAG, "Refetch: packets=" + packetCount + " credLen=" + credentialLength + " expectedCrc=" + expectedCrc);
+
+        if (packetCount <= 0 || credentialLength <= 0) {
+            throw new BleProtocolException("Credential refetch returned invalid packet metadata");
+        }
+
+        byte[][] chunks = new byte[packetCount][];
+        for (int i = 0; i < packetCount; i++) {
+            byte[] readCmd = BleCommandBuilder.buildReadPacket(deviceId, i);
+            byte[] readResp = sendAndWaitForNotification(readCmd);
+            if (readResp == null) {
+                throw new BleProtocolException("No response to read packet " + i);
+            }
+            BleResponse readResponse = BleCommandBuilder.parseResponse(deviceId, readResp);
+            String readProblem = responseProblem(readResponse, BleCommandBuilder.CMD_READ_PACKET,
+                "Read packet " + i);
+            if (readProblem != null) {
+                throw new BleProtocolException(readProblem);
+            }
+            if (readResponse.plainData.length <= 1) {
+                throw new BleProtocolException("Read packet " + i + " response too short");
+            }
+            int packetIndex = readResponse.plainData[0] & 0xFF;
+            if (packetIndex >= packetCount) {
+                throw new BleProtocolException("Read packet index out of range: " + packetIndex);
+            }
+            chunks[packetIndex] = Arrays.copyOfRange(readResponse.plainData, 1, readResponse.plainData.length);
+        }
+
+        byte[] credentialBytes = new byte[0];
+        for (int i = 0; i < packetCount; i++) {
+            if (chunks[i] == null) {
+                throw new BleProtocolException("Missing credential packet " + i);
+            }
+            byte[] newCred = new byte[credentialBytes.length + chunks[i].length];
+            System.arraycopy(credentialBytes, 0, newCred, 0, credentialBytes.length);
+            System.arraycopy(chunks[i], 0, newCred, credentialBytes.length, chunks[i].length);
+            credentialBytes = newCred;
+        }
+
+        if (credentialLength > 0 && credentialBytes.length >= credentialLength) {
+            byte[] trimmed = new byte[credentialLength];
+            System.arraycopy(credentialBytes, 0, trimmed, 0, credentialLength);
+            credentialBytes = trimmed;
+        }
+
+        if (expectedCrc >= 0) {
+            int actualCrc = com.midairlogn.seudoorunlock.crypto.CRC8.compute(credentialBytes);
+            if (actualCrc != expectedCrc) {
+                Log.w(TAG, "Credential CRC mismatch: expected=" + expectedCrc + " actual=" + actualCrc);
+                throw new BleProtocolException("Credential CRC verification failed");
+            }
+            Log.d(TAG, "Credential CRC verified OK");
+        }
+
+        String hex = CryptoUtils.bytesToHex(credentialBytes).toUpperCase(Locale.ROOT);
+        if (!hex.matches("^[0-9A-F]{64}$")) {
+            throw new BleProtocolException("Door lock returned invalid refreshed credential");
+        }
+
+        long sessionRevision = cache.getSessionRevision();
+        if (!cache.isSessionRevision(sessionRevision)) {
+            throw new BleProtocolException("Signed-in account changed");
+        }
+        cache.saveDoorLock(deviceId, cache.getBleMac(), hex, cache.getCredentialId());
+        return hex;
+    }
+
+    /** Describes why a response frame is invalid for the expected command, or null. */
+    private static String responseProblem(BleResponse response, int expectedCommand, String stage) {
         if (response.commandType != expectedCommand) {
-            fail(stage + " response command mismatch: " + response.commandType);
-            return false;
+            return stage + " response command mismatch: " + response.commandType;
         }
         if (!response.crcValid) {
-            fail(stage + " response CRC check failed");
-            return false;
+            return stage + " response CRC check failed";
         }
-        return true;
+        return null;
     }
 
     private synchronized byte[] sendAndWaitForNotification(byte[] data) throws InterruptedException {
@@ -1117,6 +1136,11 @@ public class BleUnlockManager {
     private static int parseCredentialId(String credentialId, int fallback) {
         if (credentialId == null || credentialId.isEmpty()) return fallback;
         try { return Integer.parseInt(credentialId); } catch (NumberFormatException e) { return fallback; }
+    }
+
+    /** Terminal protocol failure: the lock answered, but the exchange is invalid. */
+    private static final class BleProtocolException extends Exception {
+        BleProtocolException(String message) { super(message); }
     }
 
     // Activation state fields
