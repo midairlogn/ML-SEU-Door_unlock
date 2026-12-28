@@ -62,6 +62,8 @@ public class MainActivity extends AppCompatActivity {
     private static final String METHOD_NFC = "nfc";
     private static final String METHOD_BLE = "ble";
     private static final long AUTO_CLOSE_DELAY_MS = 3_000;
+    private static final long STATUS_RESTORE_DELAY_MS = 10_000;
+    private static final long ERROR_RESTORE_DELAY_MS = 6_000;
     private static final String STATE_AUTO_CLOSE_DEADLINE = "auto_close_deadline_uptime";
 
     private static final int RESULT_NFC_SUCCESS = 1;
@@ -771,12 +773,11 @@ public class MainActivity extends AppCompatActivity {
             .setInterpolator(new OvershootInterpolator(1.6f))
             .start();
 
-        // Restore to original state after 10 seconds (door auto-locks)
-        if (restoreRunnable != null) {
-            handler.removeCallbacks(restoreRunnable);
-        }
-        restoreRunnable = () -> updateStatusDisplay();
-        handler.postDelayed(restoreRunnable, 10_000);
+        // Refresh the credential info (a previous error left its reason here), then
+        // return to the ready display after a pause (the door auto-locks; with
+        // auto-close enabled the app finishes sooner).
+        updateDetailInfo();
+        scheduleStatusRestore(STATUS_RESTORE_DELAY_MS);
     }
 
     private void showErrorState(String message) {
@@ -784,6 +785,8 @@ public class MainActivity extends AppCompatActivity {
         int errorColor = ContextCompat.getColor(this, R.color.error);
         setStatusIcon(R.drawable.ic_warning, errorColor);
         tvStatusTitle.setText(R.string.unlock_failed);
+        // The reason owns the info line while it matters, then the ready display
+        // (and the credential info) comes back on its own.
         tvStatusDetail.setText(message);
         statusIconContainer.setAlpha(1.0f);
         stopBreathingAnimation();
@@ -796,6 +799,24 @@ public class MainActivity extends AppCompatActivity {
         shake.setDuration(480);
         shake.setInterpolator(new DecelerateInterpolator());
         shake.start();
+
+        scheduleStatusRestore(ERROR_RESTORE_DELAY_MS);
+    }
+
+    /** Returns the status card to its ready display after a transient state. */
+    private void scheduleStatusRestore(long delayMs) {
+        if (restoreRunnable != null) {
+            handler.removeCallbacks(restoreRunnable);
+        }
+        restoreRunnable = () -> updateStatusDisplay();
+        handler.postDelayed(restoreRunnable, delayMs);
+    }
+
+    private void cancelStatusRestore() {
+        if (restoreRunnable != null) {
+            handler.removeCallbacks(restoreRunnable);
+            restoreRunnable = null;
+        }
     }
 
     private boolean scheduleAutoClose() {
@@ -832,14 +853,9 @@ public class MainActivity extends AppCompatActivity {
 
     private void restoreBusyState(Bundle savedInstanceState) {
         if (savedInstanceState == null) return;
-        if (getNfcManager().isProcessing()) {
-            isBusy = true;
-            tvStatusTitle.setText(R.string.unlocking);
-            tvStatusDetail.setText("");
-            startConnectingAnimation();
-        } else if (getBleManager().isProcessing()) {
+        // An in-flight NFC attempt is shown by onResume via beginNfcUnlock().
+        if (getBleManager().isProcessing()) {
             tvStatusTitle.setText(R.string.ble_connecting);
-            tvStatusDetail.setText("");
             btnBleUnlock.setEnabled(false);
             startConnectingAnimation();
         }
@@ -1042,9 +1058,11 @@ public class MainActivity extends AppCompatActivity {
         // A tag tap takes the screen over: drop an in-flight BLE attempt so its late
         // failure cannot replace the NFC outcome (the error state cancels auto-close).
         getBleManager().cancel();
-        // After the tab switch: its listener refreshes the status text.
+        // A pending return-to-ready from a previous result must not overwrite this attempt.
+        cancelStatusRestore();
+        // After the tab switch: its listener refreshes the status text. The credential
+        // info stays visible; only the title reports the attempt.
         tvStatusTitle.setText(R.string.unlocking);
-        tvStatusDetail.setText("");
         startConnectingAnimation();
         setBusy(true);
     }
