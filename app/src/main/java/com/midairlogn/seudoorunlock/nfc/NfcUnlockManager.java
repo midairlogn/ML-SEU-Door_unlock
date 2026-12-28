@@ -451,6 +451,8 @@ public class NfcUnlockManager {
             String refreshed = credentialApi.refreshCredentialSync(resp.resultCode, currentCredential);
             abortIfSuperseded(opId);
             return refreshed;
+        } catch (NfcSupersedException e) {
+            throw e;
         } catch (Exception e) {
             Log.w(TAG, "In-session credential refresh failed", e);
             deliverError(opId, opFinished, "Credential update failed: " + e.getMessage());
