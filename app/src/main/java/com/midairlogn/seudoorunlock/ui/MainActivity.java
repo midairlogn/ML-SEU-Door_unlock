@@ -321,12 +321,15 @@ public class MainActivity extends AppCompatActivity {
         }
 
         initViews();
+        // Register listeners before handling the tag intent: switching to the NFC tab
+        // for a tag-triggered start must persist the selection like a manual toggle.
+        // Listener registration is trivial and delays nothing.
+        setupListeners();
         // Handle a tag intent before anything that can delay it (permission prompts,
         // credential sync) — the tag is only answerable for a short while.
         if (savedInstanceState == null) {
             handleNfcIntent(getIntent());
         }
-        setupListeners();
         restoreAutoClose(savedInstanceState);
         restoreBusyState(savedInstanceState);
     }
