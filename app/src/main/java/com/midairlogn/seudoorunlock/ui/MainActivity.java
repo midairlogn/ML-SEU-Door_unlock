@@ -811,7 +811,13 @@ public class MainActivity extends AppCompatActivity {
             handler.removeCallbacks(restoreRunnable);
         }
         pendingStatusRestoreDelay = delayMs;
-        restoreRunnable = () -> updateStatusDisplay();
+        // Self-clearing: once it has fired, touches no longer postpone anything and a
+        // later schedule starts clean.
+        restoreRunnable = () -> {
+            restoreRunnable = null;
+            pendingStatusRestoreDelay = 0;
+            updateStatusDisplay();
+        };
         handler.postDelayed(restoreRunnable, delayMs);
     }
 
