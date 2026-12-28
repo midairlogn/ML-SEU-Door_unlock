@@ -81,6 +81,8 @@ public class NfcUnlockManager {
 
     /** Weakly held activity used for reader-mode toggles during recovery. */
     private WeakReference<Activity> readerHostRef;
+    /** True while the host activity is resumed; a paused host must not be toggled. */
+    private volatile boolean readerHostActive = false;
 
     /** Armed while the recovery loop waits for the stack to re-report the tag. */
     private final AtomicReference<SynchronousQueue<Tag>> recoveryWaiter = new AtomicReference<>(null);
@@ -167,6 +169,7 @@ public class NfcUnlockManager {
         }
         this.pendingCallback = callback;
         this.readerHostRef = new WeakReference<>(activity);
+        this.readerHostActive = true;
         enableReaderModeNow(activity);
     }
 
@@ -186,12 +189,14 @@ public class NfcUnlockManager {
     /** Tracks the resumed activity so recovery toggles never hold a destroyed one. */
     public void attachReaderHost(Activity activity) {
         readerHostRef = new WeakReference<>(activity);
+        readerHostActive = true;
     }
 
     public void detachReaderHost(Activity activity) {
         Activity host = readerHostRef != null ? readerHostRef.get() : null;
         if (host == activity) {
             readerHostRef = null;
+            readerHostActive = false;
         }
     }
 
@@ -374,7 +379,7 @@ public class NfcUnlockManager {
                 return;
             }
 
-            DoorResponse resp = transceiveUntilValid(nfcA, deviceId, command, opId);
+            DoorResponse resp = transceiveUntilValid(nfcA, deviceId, command, source, round, opId);
             if (resp == null) {
                 throw new NfcCommException("no valid response after retries");
             }
@@ -409,10 +414,12 @@ public class NfcUnlockManager {
     }
 
     /** Sends one command until a CRC-valid response arrives; null when attempts are spent. */
-    private DoorResponse transceiveUntilValid(NfcA nfcA, int deviceId, byte[] command, int opId)
+    private DoorResponse transceiveUntilValid(NfcA nfcA, int deviceId, byte[] command,
+                                              NfcTagSource source, int round, int opId)
             throws NfcSupersedException {
         Exception lastFailure = null;
-        for (int attempt = 0; attempt < NfcOpenPolicy.COMMAND_ATTEMPTS; attempt++) {
+        int attempts = NfcOpenPolicy.attemptsFor(source, round);
+        for (int attempt = 0; attempt < attempts; attempt++) {
             abortIfSuperseded(opId);
             try {
                 byte[] response = nfcA.transceive(command);
@@ -427,7 +434,7 @@ public class NfcUnlockManager {
                 lastFailure = e;
                 Log.w(TAG, "Transceive attempt " + attempt + " failed", e);
             }
-            if (attempt < NfcOpenPolicy.COMMAND_ATTEMPTS - 1) {
+            if (attempt < attempts - 1) {
                 sleepQuietly(NfcOpenPolicy.RETRY_GAP_MS);
             }
         }
@@ -480,6 +487,7 @@ public class NfcUnlockManager {
         lastOpId.incrementAndGet();
         recoveryWaiter.set(null);
         readerHostRef = null;
+        readerHostActive = false;
         isProcessing.set(false);
     }
 
@@ -633,13 +641,13 @@ public class NfcUnlockManager {
      */
     private Tag awaitRecoveredTag(int opId) {
         Activity host = readerHostRef != null ? readerHostRef.get() : null;
-        if (host == null || host.isFinishing() || host.isDestroyed()) {
+        if (host == null || !readerHostActive || host.isFinishing() || host.isDestroyed()) {
             return null;
         }
         final Activity activity = host;
 
         for (int round = 0; round < NfcOpenPolicy.RECOVERY_ROUNDS; round++) {
-            if (!isCurrent(opId)) return null;
+            if (!isCurrent(opId) || !readerHostActive) return null;
 
             SynchronousQueue<Tag> waiter = new SynchronousQueue<>();
             recoveryWaiter.set(waiter);
@@ -647,7 +655,7 @@ public class NfcUnlockManager {
                 mainHandler.post(() -> disableReaderMode(activity));
                 sleepQuietly(NfcOpenPolicy.RECOVERY_TOGGLE_GAP_MS);
                 mainHandler.post(() -> {
-                    if (!activity.isFinishing() && !activity.isDestroyed()) {
+                    if (readerHostActive && !activity.isFinishing() && !activity.isDestroyed()) {
                         enableReaderModeNow(activity);
                     }
                 });
@@ -679,8 +687,9 @@ public class NfcUnlockManager {
     private boolean shouldResolveProjectIds() {
         int projectId = cache.getProjectId();
         int appId = cache.getAppId();
-        return projectId <= 0 || appId <= 0
-            || (projectId == ApiClient.PROJECT_ID && appId == ApiClient.APP_ID);
+        if (projectId <= 0 || appId <= 0) return true;
+        return projectId == ApiClient.PROJECT_ID && appId == ApiClient.APP_ID
+            && !cache.isProjectIdsResolved();
     }
 
     /**

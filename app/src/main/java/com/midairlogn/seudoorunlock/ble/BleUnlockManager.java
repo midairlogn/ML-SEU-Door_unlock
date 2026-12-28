@@ -1006,8 +1006,9 @@ public class BleUnlockManager {
     private boolean shouldResolveProjectIds() {
         int projectId = cache.getProjectId();
         int appId = cache.getAppId();
-        return projectId <= 0 || appId <= 0
-            || (projectId == ApiClient.PROJECT_ID && appId == ApiClient.APP_ID);
+        if (projectId <= 0 || appId <= 0) return true;
+        return projectId == ApiClient.PROJECT_ID && appId == ApiClient.APP_ID
+            && !cache.isProjectIdsResolved();
     }
 
     @SuppressLint("MissingPermission")

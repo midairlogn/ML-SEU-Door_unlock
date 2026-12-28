@@ -157,6 +157,12 @@ public class ApiClient {
     }
 
     public String executeAuthRequest(HttpUrl.Builder urlBuilder, boolean includeProjectIds) throws IOException {
+        return executeAuthRequest(urlBuilder, includeProjectIds, false);
+    }
+
+    /** @param shortCallTimeout cap the whole call at a few seconds (in-session lookups). */
+    public String executeAuthRequest(HttpUrl.Builder urlBuilder, boolean includeProjectIds,
+                                      boolean shortCallTimeout) throws IOException {
         if (includeProjectIds) {
             urlBuilder.addQueryParameter("pid", "" + PROJECT_ID);
             urlBuilder.addQueryParameter("appid", "" + APP_ID);
@@ -172,7 +178,7 @@ public class ApiClient {
             .url(signedBuilder.build())
             .get()
             .build();
-        return executeRequest(request);
+        return executeRequest(request, shortCallTimeout ? sessionClient : client);
     }
 
     public String executeBusinessRequest(HttpUrl.Builder urlBuilder,

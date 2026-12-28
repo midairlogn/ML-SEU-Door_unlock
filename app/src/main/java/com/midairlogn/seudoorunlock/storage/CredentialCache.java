@@ -23,6 +23,7 @@ public class CredentialCache {
     private static final String KEY_BUILDING_NAME = "building_name";
     private static final String KEY_BATTERY_LEVEL = "battery_level";
     private static final String KEY_UPDATED_AT = "updated_at";
+    private static final String KEY_PROJECT_IDS_RESOLVED = "project_ids_resolved";
 
     private final SecurePrefs securePrefs;
     /**
@@ -59,6 +60,9 @@ public class CredentialCache {
         String previousUser = securePrefs.getString(KEY_USER_ID, "");
         if (userId != null && !userId.equals(previousUser)) {
             sessionRevision.incrementAndGet();
+            // A different account may belong to a different deployment; the default
+            // project ids must be re-resolved for it.
+            securePrefs.remove(KEY_PROJECT_IDS_RESOLVED);
         }
         securePrefs.putString(KEY_PHONE, phone);
         securePrefs.putString(KEY_PASSWORD, password);
@@ -148,6 +152,19 @@ public class CredentialCache {
         return sessionRevision.get() == revision;
     }
 
+    /** True when a device lookup already confirmed the project ids (defaults included). */
+    public boolean isProjectIdsResolved() {
+        return "1".equals(securePrefs.getString(KEY_PROJECT_IDS_RESOLVED, "0"));
+    }
+
+    public void setProjectIdsResolved(boolean resolved) {
+        if (resolved) {
+            securePrefs.putString(KEY_PROJECT_IDS_RESOLVED, "1");
+        } else {
+            securePrefs.remove(KEY_PROJECT_IDS_RESOLVED);
+        }
+    }
+
     public boolean hasSession() {
         return !getUserId().isEmpty();
     }
@@ -188,5 +205,6 @@ public class CredentialCache {
         securePrefs.remove(KEY_BUILDING_NAME);
         securePrefs.remove(KEY_BATTERY_LEVEL);
         securePrefs.remove(KEY_UPDATED_AT);
+        securePrefs.remove(KEY_PROJECT_IDS_RESOLVED);
     }
 }

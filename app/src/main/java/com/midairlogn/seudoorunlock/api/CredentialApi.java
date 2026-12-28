@@ -390,10 +390,11 @@ public class CredentialApi {
     /**
      * Blocking credential refresh for use while a door-lock session is held open (NFC
      * tag in the field, or an open BLE link). Reads the freshest credential from the
-     * server over a short call timeout, then persists it. Never hands back the
-     * credential the lock just rejected for codes 24/25 — a stale server copy would
-     * cause an in-place retry loop — and never advances the freshness timestamp without
-     * a new key.
+     * server over a short call timeout, then persists it. The device-scoped endpoint is
+     * queried first; the unscoped fallbacks must never rebind the session to a
+     * different lock. Never hands back the credential the lock just rejected for codes
+     * 24/25 — a stale server copy would cause an in-place retry loop — and never
+     * advances the freshness timestamp without a new key.
      *
      * @param staleCode   lock result code that triggered the refresh (0 = proactive)
      * @param rejectedHex credential the lock rejected, or null for a proactive refresh
@@ -413,13 +414,26 @@ public class CredentialApi {
         }
         long sessionRevision = cache.getSessionRevision();
 
-        CredentialRecord record = fetchStaffCredentialRecord(serverUrl, projectId, appId, true);
-        if (normalizeCredentialHex(record.credential) == null) {
-            record = fetchAccommodationRecord(serverUrl, projectId, appId, true);
-        }
-        if (normalizeCredentialHex(record.credential) == null && deviceId > 0) {
-            record = fetchDoorLockCredentialRecord(serverUrl, String.valueOf(deviceId),
-                projectId, appId, true);
+        CredentialRecord record;
+        try {
+            // The device-scoped endpoint is authoritative for this lock; the unscoped
+            // lookups are fallbacks for deployments that only answer there.
+            record = deviceId > 0
+                ? fetchDoorLockCredentialRecord(serverUrl, String.valueOf(deviceId), projectId, appId, true)
+                : CredentialRecord.EMPTY;
+            if (normalizeCredentialHex(record.credential) == null) {
+                record = fetchStaffCredentialRecord(serverUrl, projectId, appId, true);
+            }
+            if (normalizeCredentialHex(record.credential) == null) {
+                record = fetchAccommodationRecord(serverUrl, projectId, appId, true);
+            }
+        } catch (Exception e) {
+            if (isApiSignError(e)) {
+                // Surface the session-expired condition itself; the UI matches on this
+                // marker to offer re-login instead of showing the raw server string.
+                throw new CredentialRefreshException(SIGNIN_REQUIRED_MESSAGE);
+            }
+            throw e;
         }
 
         String credential = normalizeCredentialHex(record.credential);
@@ -437,8 +451,14 @@ public class CredentialApi {
         String bleMac = !record.bleMac.isEmpty() ? record.bleMac : cache.getBleMac();
         int resolvedDeviceId = deviceId;
         if (!record.deviceId.isEmpty()) {
-            try { resolvedDeviceId = Integer.parseInt(record.deviceId); }
-            catch (NumberFormatException ignored) {}
+            try {
+                int parsed = Integer.parseInt(record.deviceId);
+                // Adopt the record's binding only when it matches this lock or the
+                // cache has none — a different device's row must never rebind here.
+                if (parsed > 0 && (parsed == deviceId || deviceId <= 0)) {
+                    resolvedDeviceId = parsed;
+                }
+            } catch (NumberFormatException ignored) {}
         }
         cache.saveDoorLock(resolvedDeviceId, bleMac, credential, credentialId, projectId, appId);
         cache.updateTimestamp();
@@ -682,6 +702,12 @@ public class CredentialApi {
                 if (ids[0] > 0) resolvedProjectId = ids[0];
                 if (ids[1] > 0) resolvedAppId = ids[1];
                 persistProjectIds(resolvedProjectId, resolvedAppId);
+                if (resolvedProjectId > 0 && resolvedAppId > 0) {
+                    // A successful lookup settles the defaults question: for deployments
+                    // whose real ids equal the built-in ones, later operations must not
+                    // repeat the round-trip (it runs while door-lock sessions are open).
+                    cache.setProjectIdsResolved(true);
+                }
             } catch (Exception e) {
                 Log.w(TAG, "Project lookup failed for device_id=" + deviceId, e);
             }
@@ -693,8 +719,11 @@ public class CredentialApi {
     }
 
     private boolean shouldLookupProjectIds(int projectId, int appId) {
-        return projectId <= 0 || appId <= 0
-            || (projectId == ApiClient.PROJECT_ID && appId == ApiClient.APP_ID);
+        if (projectId <= 0 || appId <= 0) return true;
+        // Ids equal to the built-in defaults are ambiguous (deployment really uses them,
+        // or they are placeholders); look them up once, then trust the answer.
+        return projectId == ApiClient.PROJECT_ID && appId == ApiClient.APP_ID
+            && !cache.isProjectIdsResolved();
     }
 
     private int[] fetchProjectIdsByDeviceIdSync(int deviceId) throws Exception {
@@ -704,7 +733,7 @@ public class CredentialApi {
         HttpUrl.Builder urlBuilder = httpUrl.newBuilder()
             .addQueryParameter("device_id", String.valueOf(deviceId));
 
-        String responseJson = api.executeAuthRequest(urlBuilder, false);
+        String responseJson = api.executeAuthRequest(urlBuilder, false, true);
         String dataStr = ApiClient.extractDataField(responseJson);
         JSONObject data = new JSONObject(dataStr);
         return new int[]{

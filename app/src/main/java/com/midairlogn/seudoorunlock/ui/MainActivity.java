@@ -211,11 +211,15 @@ public class MainActivity extends AppCompatActivity {
     private void handleNfcSuccess(DoorResponse response, boolean credentialRefreshed) {
         if (response != null) {
             showSuccessState();
-            if (credentialRefreshed) {
-                showToast(R.string.credential_refreshed_auto, Toast.LENGTH_SHORT);
-            }
-            if (!scheduleAutoClose()) {
-                showToast(R.string.unlock_success, Toast.LENGTH_SHORT);
+            boolean autoClosing = scheduleAutoClose();
+            if (!autoClosing) {
+                // The auto-close toast already announces success; showing the extra
+                // message alongside it would just be cancelled immediately.
+                if (credentialRefreshed) {
+                    showToast(R.string.credential_refreshed_auto, Toast.LENGTH_SHORT);
+                } else {
+                    showToast(R.string.unlock_success, Toast.LENGTH_SHORT);
+                }
             }
         } else {
             // Activation completed
@@ -226,14 +230,17 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void handleNfcError(String message) {
-        if (NfcUnlockManager.MSG_DOOR_NO_RESPONSE.equals(message)) {
+        boolean signInRequired = isSignInRequiredMessage(message);
+        if (signInRequired) {
+            message = getString(R.string.session_expired_relogin_required);
+        } else if (NfcUnlockManager.MSG_DOOR_NO_RESPONSE.equals(message)) {
             message = getString(R.string.nfc_no_response_retap);
         } else if (NfcUnlockManager.MSG_TAG_NOT_A_DOOR_LOCK.equals(message)) {
             message = getString(R.string.not_a_door_tag);
         }
         showErrorState(message);
         setBusy(false);
-        if (CredentialApi.SIGNIN_REQUIRED_MESSAGE.equals(message)) {
+        if (signInRequired) {
             promptReLogin();
         }
     }
@@ -253,8 +260,23 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void handleBleError(String message) {
+        boolean signInRequired = isSignInRequiredMessage(message);
+        if (signInRequired) {
+            message = getString(R.string.session_expired_relogin_required);
+        }
         showErrorState(message);
         btnBleUnlock.setEnabled(true);
+        if (signInRequired) {
+            promptReLogin();
+        }
+    }
+
+    /**
+     * Refresh failures wrap the underlying reason ("Credential update failed: …"), so
+     * the sign-in condition is detected by marker instead of exact match.
+     */
+    private static boolean isSignInRequiredMessage(String message) {
+        return message != null && message.contains(CredentialApi.SIGNIN_REQUIRED_MESSAGE);
     }
 
     private void consumePendingUnlockResult() {
