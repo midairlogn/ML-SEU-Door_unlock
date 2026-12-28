@@ -3,11 +3,8 @@ package com.midairlogn.seudoorunlock.nfc;
 import android.app.Activity;
 import android.content.Intent;
 import android.nfc.NfcAdapter;
-import android.nfc.Tag;
 import android.os.Bundle;
 import android.util.Log;
-
-import androidx.core.content.IntentCompat;
 
 import com.midairlogn.seudoorunlock.ui.MainActivity;
 
@@ -30,9 +27,11 @@ public class NfcPendingActivity extends Activity {
             if (intent.getData() != null) {
                 mainIntent.setData(intent.getData());
             }
-            if (intent.hasExtra(NfcAdapter.EXTRA_TAG)) {
-                Tag tag = IntentCompat.getParcelableExtra(intent, NfcAdapter.EXTRA_TAG, Tag.class);
-                mainIntent.putExtra(NfcAdapter.EXTRA_TAG, tag);
+            // Forward every extra (the tag and the already-parsed NDEF messages) so the
+            // unlock path can resolve the device id without touching the tag again.
+            Bundle extras = intent.getExtras();
+            if (extras != null) {
+                mainIntent.putExtras(extras);
             }
             mainIntent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
             startActivity(mainIntent);

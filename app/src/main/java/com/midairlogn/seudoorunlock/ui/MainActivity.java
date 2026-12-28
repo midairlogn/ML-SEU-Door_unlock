@@ -287,18 +287,20 @@ public class MainActivity extends AppCompatActivity {
         cache = CredentialCache.getInstance(this);
         prefs = getSharedPreferences(SettingsActivity.PREFS_NAME, MODE_PRIVATE);
 
-        if (!cache.hasSession()) {
+        // Keystore-free check: a tag-triggered cold start must reach the unlock path
+        // without blocking the main thread on keystore initialization.
+        if (!cache.hasSessionFast()) {
             navigateToLogin();
             return;
         }
 
         initViews();
-        setupListeners();
-        requestPermissions();
-        refreshCredentials();
+        // Handle a tag intent before anything that can delay it (permission prompts,
+        // credential sync) — the tag is only answerable for a short while.
         if (savedInstanceState == null) {
             handleNfcIntent(getIntent());
         }
+        setupListeners();
         restoreAutoClose(savedInstanceState);
         restoreBusyState(savedInstanceState);
     }
@@ -359,6 +361,9 @@ public class MainActivity extends AppCompatActivity {
                 } else if (checkedId == R.id.btnTabBle) {
                     selectedMethod = METHOD_BLE;
                     getNfcManager().disableReaderMode(this);
+                    // Bluetooth permissions are only needed when BLE is actually used;
+                    // prompting at startup would pop a dialog over a tag interaction.
+                    if (!hasAllPermissions()) requestPermissions();
                 }
                 prefs.edit().putString(PREF_SELECTED_METHOD, selectedMethod).apply();
                 updateStatusDisplay();
@@ -879,6 +884,7 @@ public class MainActivity extends AppCompatActivity {
     protected void onResume() {
         super.onResume();
         isResumed = true;
+        getNfcManager().attachReaderHost(this);
         if (cache.hasSession()) {
             getNfcManager().setCallback(nfcCallback);
             getBleManager().setCallback(bleCallback);
@@ -906,17 +912,19 @@ public class MainActivity extends AppCompatActivity {
         isResumed = false;
         super.onPause();
         unregisterNfcStateReceiver();
+        getNfcManager().detachReaderHost(this);
         getNfcManager().disableReaderMode(this);
     }
 
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        setIntent(intent);
         handleNfcIntent(intent);
     }
 
     private void handleNfcIntent(Intent intent) {
-        if (intent == null || isBusy || getNfcManager().isProcessing()) return;
+        if (intent == null) return;
         String action = intent.getAction();
         if (NfcAdapter.ACTION_TAG_DISCOVERED.equals(action)
             || NfcAdapter.ACTION_TECH_DISCOVERED.equals(action)
@@ -937,7 +945,8 @@ public class MainActivity extends AppCompatActivity {
 
             // Don't enable reader mode here; it resets the NFC controller and
             // interrupts the NfcA session from the intent tag. Reader mode will
-            // be re-enabled after processing completes via setBusy(false).
+            // be re-enabled after processing completes via setBusy(false). A newer
+            // tag event preempts the in-flight attempt instead of being dropped.
             setBusy(true);
             if (!getNfcManager().handleIntent(intent, nfcCallback)) {
                 setBusy(false);
