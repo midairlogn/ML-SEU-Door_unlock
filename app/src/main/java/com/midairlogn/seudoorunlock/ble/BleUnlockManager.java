@@ -62,7 +62,6 @@ public class BleUnlockManager {
         void onSuccess(String message);
         void onActivationSuccess(String message);
         void onError(String message);
-        void onExpired();
     }
 
     private final Context context;

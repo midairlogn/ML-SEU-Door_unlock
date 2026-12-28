@@ -65,21 +65,21 @@ public class MainActivity extends AppCompatActivity {
 
     private static final int RESULT_NFC_SUCCESS = 1;
     private static final int RESULT_NFC_ERROR = 2;
-    private static final int RESULT_NFC_EXPIRED = 3;
     private static final int RESULT_BLE_SUCCESS = 4;
     private static final int RESULT_BLE_ACTIVATED = 5;
     private static final int RESULT_BLE_ERROR = 6;
-    private static final int RESULT_BLE_EXPIRED = 7;
 
     private static final class PendingUnlockResult {
         final int type;
         final DoorResponse response;
         final String message;
+        final boolean credentialRefreshed;
 
-        PendingUnlockResult(int type, DoorResponse response, String message) {
+        PendingUnlockResult(int type, DoorResponse response, String message, boolean credentialRefreshed) {
             this.type = type;
             this.response = response;
             this.message = message;
+            this.credentialRefreshed = credentialRefreshed;
         }
     }
 
@@ -155,30 +155,21 @@ public class MainActivity extends AppCompatActivity {
 
     private final NfcUnlockManager.NfcCallback nfcCallback = new NfcUnlockManager.NfcCallback() {
         @Override
-        public void onSuccess(DoorResponse response) {
+        public void onSuccess(DoorResponse response, boolean credentialRefreshed) {
             if (deferUnlockResult()) {
-                pendingUnlockResult = new PendingUnlockResult(RESULT_NFC_SUCCESS, response, null);
+                pendingUnlockResult = new PendingUnlockResult(RESULT_NFC_SUCCESS, response, null, credentialRefreshed);
                 return;
             }
-            handleNfcSuccess(response);
+            handleNfcSuccess(response, credentialRefreshed);
         }
 
         @Override
         public void onError(String message) {
             if (deferUnlockResult()) {
-                pendingUnlockResult = new PendingUnlockResult(RESULT_NFC_ERROR, null, message);
+                pendingUnlockResult = new PendingUnlockResult(RESULT_NFC_ERROR, null, message, false);
                 return;
             }
             handleNfcError(message);
-        }
-
-        @Override
-        public void onExpired() {
-            if (deferUnlockResult()) {
-                pendingUnlockResult = new PendingUnlockResult(RESULT_NFC_EXPIRED, null, null);
-                return;
-            }
-            handleNfcExpired();
         }
     };
 
@@ -186,7 +177,7 @@ public class MainActivity extends AppCompatActivity {
         @Override
         public void onSuccess(String message) {
             if (deferUnlockResult()) {
-                pendingUnlockResult = new PendingUnlockResult(RESULT_BLE_SUCCESS, null, message);
+                pendingUnlockResult = new PendingUnlockResult(RESULT_BLE_SUCCESS, null, message, false);
                 return;
             }
             handleBleSuccess(message);
@@ -195,7 +186,7 @@ public class MainActivity extends AppCompatActivity {
         @Override
         public void onActivationSuccess(String message) {
             if (deferUnlockResult()) {
-                pendingUnlockResult = new PendingUnlockResult(RESULT_BLE_ACTIVATED, null, message);
+                pendingUnlockResult = new PendingUnlockResult(RESULT_BLE_ACTIVATED, null, message, false);
                 return;
             }
             handleBleActivation(message);
@@ -204,19 +195,10 @@ public class MainActivity extends AppCompatActivity {
         @Override
         public void onError(String message) {
             if (deferUnlockResult()) {
-                pendingUnlockResult = new PendingUnlockResult(RESULT_BLE_ERROR, null, message);
+                pendingUnlockResult = new PendingUnlockResult(RESULT_BLE_ERROR, null, message, false);
                 return;
             }
             handleBleError(message);
-        }
-
-        @Override
-        public void onExpired() {
-            if (deferUnlockResult()) {
-                pendingUnlockResult = new PendingUnlockResult(RESULT_BLE_EXPIRED, null, null);
-                return;
-            }
-            handleBleExpired();
         }
     };
 
@@ -224,9 +206,12 @@ public class MainActivity extends AppCompatActivity {
         return !isFinishing() && !isResumed;
     }
 
-    private void handleNfcSuccess(DoorResponse response) {
+    private void handleNfcSuccess(DoorResponse response, boolean credentialRefreshed) {
         if (response != null) {
             showSuccessState();
+            if (credentialRefreshed) {
+                showToast(R.string.credential_refreshed_auto, Toast.LENGTH_SHORT);
+            }
             if (!scheduleAutoClose()) {
                 showToast(R.string.unlock_success, Toast.LENGTH_SHORT);
             }
@@ -239,15 +224,14 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void handleNfcError(String message) {
+        if (NfcUnlockManager.MSG_DOOR_NO_RESPONSE.equals(message)) {
+            message = getString(R.string.nfc_no_response_retap);
+        }
         showErrorState(message);
         setBusy(false);
-    }
-
-    private void handleNfcExpired() {
-        cancelAutoClose(false);
-        tvStatusTitle.setText(R.string.session_expired);
-        refreshCredentials();
-        setBusy(false);
+        if (CredentialApi.SIGNIN_REQUIRED_MESSAGE.equals(message)) {
+            promptReLogin();
+        }
     }
 
     private void handleBleSuccess(String message) {
@@ -269,25 +253,16 @@ public class MainActivity extends AppCompatActivity {
         btnBleUnlock.setEnabled(true);
     }
 
-    private void handleBleExpired() {
-        cancelAutoClose(false);
-        tvStatusTitle.setText(R.string.session_expired);
-        refreshCredentials();
-        btnBleUnlock.setEnabled(true);
-    }
-
     private void consumePendingUnlockResult() {
         PendingUnlockResult result = pendingUnlockResult;
         pendingUnlockResult = null;
         if (result == null) return;
         switch (result.type) {
-            case RESULT_NFC_SUCCESS: handleNfcSuccess(result.response); break;
+            case RESULT_NFC_SUCCESS: handleNfcSuccess(result.response, result.credentialRefreshed); break;
             case RESULT_NFC_ERROR: handleNfcError(result.message); break;
-            case RESULT_NFC_EXPIRED: handleNfcExpired(); break;
             case RESULT_BLE_SUCCESS: handleBleSuccess(result.message); break;
             case RESULT_BLE_ACTIVATED: handleBleActivation(result.message); break;
             case RESULT_BLE_ERROR: handleBleError(result.message); break;
-            case RESULT_BLE_EXPIRED: handleBleExpired(); break;
             default: break;
         }
     }

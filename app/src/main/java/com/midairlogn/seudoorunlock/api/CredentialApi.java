@@ -26,6 +26,9 @@ public class CredentialApi {
     private static final String TAG = "ZL_CredentialApi";
     private static final Object SESSION_REFRESH_LOCK = new Object();
 
+    /** Server message shown when the business signing key can no longer be refreshed. */
+    public static final String SIGNIN_REQUIRED_MESSAGE = "Session expired, please sign in again";
+
     public interface SyncCallback {
         void onSuccess(DoorLockInfo info);
         void onError(String message);
@@ -34,6 +37,11 @@ public class CredentialApi {
     public interface ActivationCallback {
         void onSuccess(NfcActivationStep step);
         void onError(String message);
+    }
+
+    /** Thrown when the server cannot provide a usable credential for an in-session retry. */
+    public static class CredentialRefreshException extends Exception {
+        public CredentialRefreshException(String message) { super(message); }
     }
 
     private final ApiClient api;
@@ -180,6 +188,12 @@ public class CredentialApi {
 
     private CredentialRecord fetchStaffCredentialRecord(String serverUrl, int projectId, int appId)
             throws Exception {
+        return fetchStaffCredentialRecord(serverUrl, projectId, appId, false);
+    }
+
+    private CredentialRecord fetchStaffCredentialRecord(String serverUrl, int projectId, int appId,
+                                                         boolean fastCallTimeout)
+            throws Exception {
         try {
             HttpUrl credUrl = HttpUrl.parse(serverUrl + "/webapi/v1/staff/credentials");
             if (credUrl == null) return CredentialRecord.EMPTY;
@@ -188,7 +202,8 @@ public class CredentialApi {
                 .addQueryParameter("user_id", cache.getUserId())
                 .addQueryParameter("identitycode", cache.getIdentityCode());
 
-            return parseCredentialRecord(executeBusinessGetData(credBuilder, projectId, appId));
+            return parseCredentialRecord(
+                executeBusinessGetData(credBuilder, projectId, appId, fastCallTimeout));
         } catch (Exception e) {
             if (isApiSignError(e)) throw e;
             Log.w(TAG, "Failed to fetch staff credentials", e);
@@ -197,7 +212,13 @@ public class CredentialApi {
     }
 
     private CredentialRecord fetchDoorLockCredentialRecord(String serverUrl, String deviceId,
-                                                            int projectId, int appId) throws Exception {
+                                                             int projectId, int appId) throws Exception {
+        return fetchDoorLockCredentialRecord(serverUrl, deviceId, projectId, appId, false);
+    }
+
+    private CredentialRecord fetchDoorLockCredentialRecord(String serverUrl, String deviceId,
+                                                             int projectId, int appId,
+                                                             boolean fastCallTimeout) throws Exception {
         try {
             HttpUrl credUrl = HttpUrl.parse(serverUrl + "/webapi/v1/staff/door_lock/credentials");
             if (credUrl == null) return CredentialRecord.EMPTY;
@@ -209,7 +230,7 @@ public class CredentialApi {
                 credBuilder.addQueryParameter("device_id", deviceId);
             }
 
-            return parseCredentialRecord(executeBusinessGetData(credBuilder, projectId, appId));
+            return parseCredentialRecord(executeBusinessGetData(credBuilder, projectId, appId, fastCallTimeout));
         } catch (Exception e) {
             if (isApiSignError(e)) throw e;
             Log.w(TAG, "Failed to fetch credential from credentials endpoint", e);
@@ -280,7 +301,7 @@ public class CredentialApi {
                 Log.e(TAG, "Credential sync error", e);
                 String message = e.getMessage();
                 if (message != null && message.contains("api_sign_error")) {
-                    mainHandler.post(() -> callback.onError("Session expired, please sign in again"));
+                    mainHandler.post(() -> callback.onError(SIGNIN_REQUIRED_MESSAGE));
                 } else {
                     mainHandler.post(() -> callback.onError("Error: " + message));
                 }
@@ -299,15 +320,97 @@ public class CredentialApi {
         return executeBusinessGetData(urlBuilder, projectId, appId);
     }
 
+    /**
+     * Blocking credential refresh for use while a door-lock session is held open (NFC
+     * tag in the field, or an open BLE link). Reads the freshest credential from the
+     * server over a short call timeout, then persists it. Never hands back the
+     * credential the lock just rejected for codes 24/25 — a stale server copy would
+     * cause an in-place retry loop — and never advances the freshness timestamp without
+     * a new key.
+     *
+     * @param staleCode   lock result code that triggered the refresh (0 = proactive)
+     * @param rejectedHex credential the lock rejected, or null for a proactive refresh
+     * @return the refreshed 64-hex credential
+     */
+    public String refreshCredentialSync(int staleCode, String rejectedHex) throws Exception {
+        String serverUrl = ApiClient.normalizeServerUrl(cache.getServerUrl());
+        if (serverUrl.isEmpty()) throw new CredentialRefreshException("No server URL");
+
+        int projectId = cache.getProjectId();
+        int appId = cache.getAppId();
+        int deviceId = cache.getDeviceId();
+        if (deviceId > 0) {
+            int[] ids = resolveProjectIdsForDevice(deviceId, projectId, appId);
+            projectId = ids[0];
+            appId = ids[1];
+        }
+        long sessionRevision = cache.getSessionRevision();
+
+        CredentialRecord record = fetchStaffCredentialRecord(serverUrl, projectId, appId, true);
+        if (normalizeCredentialHex(record.credential) == null) {
+            record = fetchAccommodationRecord(serverUrl, projectId, appId, true);
+        }
+        if (normalizeCredentialHex(record.credential) == null && deviceId > 0) {
+            record = fetchDoorLockCredentialRecord(serverUrl, String.valueOf(deviceId),
+                projectId, appId, true);
+        }
+
+        String credential = normalizeCredentialHex(record.credential);
+        if (credential == null) {
+            throw new CredentialRefreshException("Server returned no valid credential");
+        }
+        if ((staleCode == 24 || staleCode == 25) && credential.equalsIgnoreCase(rejectedHex)) {
+            throw new CredentialRefreshException("Server returned the same expired credential");
+        }
+        if (!cache.isSessionRevision(sessionRevision)) {
+            throw new CredentialRefreshException("Signed-in account changed");
+        }
+
+        int credentialId = record.credentialId != 0 ? record.credentialId : cache.getCredentialId();
+        String bleMac = !record.bleMac.isEmpty() ? record.bleMac : cache.getBleMac();
+        int resolvedDeviceId = deviceId;
+        if (!record.deviceId.isEmpty()) {
+            try { resolvedDeviceId = Integer.parseInt(record.deviceId); }
+            catch (NumberFormatException ignored) {}
+        }
+        cache.saveDoorLock(resolvedDeviceId, bleMac, credential, credentialId, projectId, appId);
+        cache.updateTimestamp();
+        return credential;
+    }
+
+    private CredentialRecord fetchAccommodationRecord(String serverUrl, int projectId, int appId,
+                                                       boolean fastCallTimeout) throws Exception {
+        try {
+            HttpUrl httpUrl = HttpUrl.parse(serverUrl + "/webapi/v1/student/accommodation/details");
+            if (httpUrl == null) return CredentialRecord.EMPTY;
+
+            HttpUrl.Builder urlBuilder = httpUrl.newBuilder()
+                .addQueryParameter("user_id", cache.getUserId())
+                .addQueryParameter("identitycode", cache.getIdentityCode());
+
+            return parseCredentialRecord(executeBusinessGetData(urlBuilder, projectId, appId, fastCallTimeout));
+        } catch (Exception e) {
+            if (isApiSignError(e)) throw e;
+            Log.w(TAG, "Failed to fetch accommodation details", e);
+            return CredentialRecord.EMPTY;
+        }
+    }
+
     private String executeBusinessGetData(HttpUrl.Builder baseBuilder, int projectId, int appId)
             throws Exception {
+        return executeBusinessGetData(baseBuilder, projectId, appId, false);
+    }
+
+    private String executeBusinessGetData(HttpUrl.Builder baseBuilder, int projectId, int appId,
+                                           boolean fastCallTimeout) throws Exception {
         HttpUrl baseUrl = baseBuilder.build();
+        boolean retriedNetworkOnce = false;
         for (int attempt = 0; attempt < 2; attempt++) {
             String rejectedSecret = cache.getSessionSecret();
             try {
                 String responseJson = api.executeBusinessRequest(baseUrl.newBuilder(), rejectedSecret,
                     projectId > 0 ? projectId : ApiClient.PROJECT_ID,
-                    appId > 0 ? appId : ApiClient.APP_ID);
+                    appId > 0 ? appId : ApiClient.APP_ID, fastCallTimeout);
                 return ApiClient.extractDataField(responseJson);
             } catch (JSONException e) {
                 if (attempt > 0 || !isApiSignError(e)) throw e;
@@ -319,6 +422,13 @@ public class CredentialApi {
                     projectId = resolvedIds[0];
                     appId = resolvedIds[1];
                 }
+            } catch (IOException e) {
+                // The business server runs behind replicas that occasionally drop
+                // requests; one immediate retry tends to land on a healthy endpoint.
+                // Server-side rejections are never retried.
+                if (retriedNetworkOnce) throw e;
+                retriedNetworkOnce = true;
+                Log.w(TAG, "Business request network error, retrying once: " + e.getMessage());
             }
         }
         throw new IllegalStateException("Business request retry exhausted");
@@ -391,11 +501,9 @@ public class CredentialApi {
     public void fetchProjectByDeviceId(int deviceId, ActivationCallback callback) {
         executor.execute(() -> {
             try {
-                int[] ids = fetchProjectIdsByDeviceIdSync(deviceId);
+                int[] ids = fetchProjectIdsSync(deviceId);
                 int projectId = ids[0];
                 int appId = ids[1];
-                persistProjectIds(projectId, appId);
-
                 JSONObject result = new JSONObject();
                 result.put("projectId", projectId);
                 result.put("appId", appId);
@@ -408,66 +516,68 @@ public class CredentialApi {
         });
     }
 
+    /** Blocking project lookup; resolved ids are persisted for later requests. */
+    public int[] fetchProjectIdsSync(int deviceId) throws Exception {
+        int[] ids = fetchProjectIdsByDeviceIdSync(deviceId);
+        persistProjectIds(ids[0], ids[1]);
+        return ids;
+    }
+
     public void findOrCreateDigitalCredential(int deviceId, int projectId, int appId,
                                                ActivationCallback callback) {
         executor.execute(() -> {
             try {
-                String serverUrl = ApiClient.normalizeServerUrl(cache.getServerUrl());
-                if (serverUrl.isEmpty()) {
-                    mainHandler.post(() -> callback.onError("No server URL"));
-                    return;
-                }
-
-                if (cache.getCredentialId() > 0) {
-                    String credentialId = String.valueOf(cache.getCredentialId());
-                    JSONObject result = new JSONObject();
-                    result.put("credential_id", credentialId);
-                    mainHandler.post(() -> callback.onSuccess(
-                        new NfcActivationStep(result, new ArrayList<>(), credentialId, null)));
-                    return;
-                }
-
-                // Try to find existing type-3 credential
-                String existingId = fetchDigitalCredentialId(serverUrl, deviceId, projectId, appId);
-                if (existingId != null) {
-                    JSONObject result = new JSONObject();
-                    result.put("credential_id", existingId);
-                    mainHandler.post(() -> callback.onSuccess(
-                        new NfcActivationStep(result, new ArrayList<>(), existingId, null)));
-                    return;
-                }
-
-                // Create new digital credential
-                HttpUrl httpUrl = HttpUrl.parse(serverUrl + "/webapi/v1/door_lock/credential/create");
-                if (httpUrl == null) {
-                    mainHandler.post(() -> callback.onError("Invalid server URL"));
-                    return;
-                }
-                HttpUrl.Builder urlBuilder = httpUrl.newBuilder()
-                    .addQueryParameter("device_id", String.valueOf(deviceId))
-                    .addQueryParameter("type", "3")
-                    .addQueryParameter("value", String.format(java.util.Locale.US, "%06d", (int) (Math.random() * 1000000)))
-                    .addQueryParameter("user_id", cache.getUserId())
-                    .addQueryParameter("identitycode", cache.getIdentityCode());
-
-                String dataStr = executeBusinessPostData(urlBuilder, projectId, appId);
-
-                Object data = parseJsonValue(dataStr);
-                String credentialId = extractCredentialId(data);
-                if (credentialId == null || credentialId.isEmpty()) {
-                    mainHandler.post(() -> callback.onError("Server did not return digital credential ID"));
-                    return;
-                }
-
-                JSONObject result = new JSONObject();
-                result.put("credential_id", credentialId);
-                mainHandler.post(() -> callback.onSuccess(
-                    new NfcActivationStep(result, new ArrayList<>(), credentialId, null)));
+                NfcActivationStep step = findOrCreateDigitalCredentialSync(deviceId, projectId, appId);
+                mainHandler.post(() -> callback.onSuccess(step));
             } catch (Exception e) {
                 Log.e(TAG, "findOrCreateDigitalCredential error", e);
                 mainHandler.post(() -> callback.onError("Error: " + e.getMessage()));
             }
         });
+    }
+
+    public NfcActivationStep findOrCreateDigitalCredentialSync(int deviceId, int projectId, int appId)
+            throws Exception {
+        String serverUrl = ApiClient.normalizeServerUrl(cache.getServerUrl());
+        if (serverUrl.isEmpty()) throw new Exception("No server URL");
+
+        if (cache.getCredentialId() > 0) {
+            String credentialId = String.valueOf(cache.getCredentialId());
+            JSONObject result = new JSONObject();
+            result.put("credential_id", credentialId);
+            return new NfcActivationStep(result, new ArrayList<>(), credentialId, null);
+        }
+
+        // Try to find existing type-3 credential
+        String existingId = fetchDigitalCredentialId(serverUrl, deviceId, projectId, appId);
+        if (existingId != null) {
+            JSONObject result = new JSONObject();
+            result.put("credential_id", existingId);
+            return new NfcActivationStep(result, new ArrayList<>(), existingId, null);
+        }
+
+        // Create new digital credential
+        HttpUrl httpUrl = HttpUrl.parse(serverUrl + "/webapi/v1/door_lock/credential/create");
+        if (httpUrl == null) throw new Exception("Invalid server URL");
+
+        HttpUrl.Builder urlBuilder = httpUrl.newBuilder()
+            .addQueryParameter("device_id", String.valueOf(deviceId))
+            .addQueryParameter("type", "3")
+            .addQueryParameter("value", String.format(java.util.Locale.US, "%06d", (int) (Math.random() * 1000000)))
+            .addQueryParameter("user_id", cache.getUserId())
+            .addQueryParameter("identitycode", cache.getIdentityCode());
+
+        String dataStr = executeBusinessPostData(urlBuilder, projectId, appId);
+
+        Object data = parseJsonValue(dataStr);
+        String credentialId = extractCredentialId(data);
+        if (credentialId == null || credentialId.isEmpty()) {
+            throw new Exception("Server did not return digital credential ID");
+        }
+
+        JSONObject result = new JSONObject();
+        result.put("credential_id", credentialId);
+        return new NfcActivationStep(result, new ArrayList<>(), credentialId, null);
     }
 
     private String fetchDigitalCredentialId(String serverUrl, int deviceId, int projectId, int appId)

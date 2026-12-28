@@ -28,8 +28,15 @@ public class ApiClient {
     public static final int PROJECT_ID = 21048;
     public static final int APP_ID = 20104;
     private static final String AUTH_SIGN_SECRET = "6d5dbb85b949447a95ff8fda9a9b759b";
+    /**
+     * Overall call timeout for requests made while a door-lock session is held open
+     * (tag in the field / BLE link up). The default timeouts suit background syncs,
+     * but a hung server here would hold the session open until the lock drops it.
+     */
+    private static final int SESSION_CALL_TIMEOUT_SECONDS = 6;
 
     private final OkHttpClient client;
+    private final OkHttpClient sessionClient;
     private static ApiClient instance;
 
     private ApiClient() {
@@ -37,6 +44,9 @@ public class ApiClient {
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)
+            .build();
+        sessionClient = client.newBuilder()
+            .callTimeout(SESSION_CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .build();
     }
 
@@ -100,8 +110,12 @@ public class ApiClient {
     }
 
     public String executeRequest(Request request) throws IOException {
+        return executeRequest(request, client);
+    }
+
+    private String executeRequest(Request request, OkHttpClient httpClient) throws IOException {
         Log.d(TAG, "Request: " + describeRequest(request));
-        try (Response response = client.newCall(request).execute()) {
+        try (Response response = httpClient.newCall(request).execute()) {
             String body = response.body() != null ? response.body().string() : "";
             Log.d(TAG, "Response code: " + response.code());
             return body;
@@ -173,6 +187,14 @@ public class ApiClient {
     public String executeBusinessRequest(HttpUrl.Builder urlBuilder,
                                           String sessionSecret,
                                           int projectId, int appId) throws IOException {
+        return executeBusinessRequest(urlBuilder, sessionSecret, projectId, appId, false);
+    }
+
+    /** @param shortCallTimeout cap the whole call at a few seconds (in-session refreshes). */
+    public String executeBusinessRequest(HttpUrl.Builder urlBuilder,
+                                          String sessionSecret,
+                                          int projectId, int appId,
+                                          boolean shortCallTimeout) throws IOException {
         urlBuilder.addQueryParameter("pid", "" + projectId);
         urlBuilder.addQueryParameter("appid", "" + appId);
         String nonce = generateNonce(32);
@@ -186,7 +208,7 @@ public class ApiClient {
             .url(signedBuilder.build())
             .get()
             .build();
-        return executeRequest(request);
+        return executeRequest(request, shortCallTimeout ? sessionClient : client);
     }
 
     public String executeBusinessPost(HttpUrl.Builder urlBuilder,

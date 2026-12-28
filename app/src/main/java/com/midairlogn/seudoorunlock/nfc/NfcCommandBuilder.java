@@ -11,7 +11,6 @@ public final class NfcCommandBuilder {
 
     private static final String TAG = "ZL_NfcCmdBuilder";
     private static final byte HEADER = (byte) 0xB1;
-    private static final byte SUBCOMMAND = 0x0D;
     private static final int ENCRYPTED_LEN = 36;
 
     private NfcCommandBuilder() {}
@@ -33,12 +32,12 @@ public final class NfcCommandBuilder {
 
         byte[] command = new byte[40];
         command[0] = HEADER;
-        command[1] = SUBCOMMAND;
+        command[1] = (byte) DoorResponse.COMMAND_UNLOCK;
         command[2] = (byte) ENCRYPTED_LEN;
         System.arraycopy(encrypted, 0, command, 3, ENCRYPTED_LEN);
 
         byte[] crcInput = new byte[2 + ENCRYPTED_LEN];
-        crcInput[0] = SUBCOMMAND;
+        crcInput[0] = command[1];
         crcInput[1] = (byte) ENCRYPTED_LEN;
         System.arraycopy(plainData, 0, crcInput, 2, ENCRYPTED_LEN);
         command[39] = (byte) CRC8.compute(crcInput);
@@ -79,9 +78,15 @@ public final class NfcCommandBuilder {
             crcValid = (frame[3 + payloadSize] & 0xFF) == expectedCrc;
         }
 
-        boolean success = resultCode == 0 || resultCode == 23;
+        // A frame may only contribute a rotated key when the CRC verifies, the command
+        // byte echoes the unlock subcommand, and the result code is one that is allowed
+        // to carry a key (0/23 successful rotation, 27 key update requested). Failure
+        // frames (24/25 and friends) and frames with a broken CRC must never have their
+        // payload bytes persisted as a credential.
+        boolean commandMatches = commandId == DoorResponse.COMMAND_UNLOCK;
         String updatedCredentialHex = null;
-        if (success && plainPayload.length >= 36) {
+        if (crcValid && commandMatches && plainPayload.length >= 36
+                && (resultCode == 0 || resultCode == 23 || resultCode == 27)) {
             byte[] credBytes = new byte[32];
             System.arraycopy(plainPayload, 4, credBytes, 0, 32);
             boolean hasNonZero = false;

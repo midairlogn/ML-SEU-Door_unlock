@@ -2,6 +2,8 @@ package com.midairlogn.seudoorunlock.storage;
 
 import android.content.Context;
 
+import java.util.concurrent.atomic.AtomicLong;
+
 public class CredentialCache {
 
     private static final String KEY_PHONE = "phone";
@@ -23,6 +25,12 @@ public class CredentialCache {
     private static final String KEY_UPDATED_AT = "updated_at";
 
     private final SecurePrefs securePrefs;
+    /**
+     * Monotonic token distinguishing one login from the next. Background operations
+     * capture it up front and re-check it before persisting, so a late callback can
+     * never write one account's door-lock data into another account's session.
+     */
+    private final AtomicLong sessionRevision = new AtomicLong(0);
 
     private static CredentialCache instance;
 
@@ -48,6 +56,10 @@ public class CredentialCache {
                             String identityCode, String platformToken,
                             String sessionSecret, String serverUrl,
                             int projectId, int appId) {
+        String previousUser = securePrefs.getString(KEY_USER_ID, "");
+        if (userId != null && !userId.equals(previousUser)) {
+            sessionRevision.incrementAndGet();
+        }
         securePrefs.putString(KEY_PHONE, phone);
         securePrefs.putString(KEY_PASSWORD, password);
         securePrefs.putString(KEY_USER_ID, userId);
@@ -127,6 +139,15 @@ public class CredentialCache {
         try { return Long.parseLong(val); } catch (Exception e) { return 0; }
     }
 
+    public long getSessionRevision() {
+        return sessionRevision.get();
+    }
+
+    /** True when the session that captured {@code revision} is still the current one. */
+    public boolean isSessionRevision(long revision) {
+        return sessionRevision.get() == revision;
+    }
+
     public boolean hasSession() {
         return !getUserId().isEmpty();
     }
@@ -154,6 +175,7 @@ public class CredentialCache {
     }
 
     public void clear() {
+        sessionRevision.incrementAndGet();
         securePrefs.remove(KEY_PHONE);
         securePrefs.remove(KEY_PASSWORD);
         securePrefs.remove(KEY_USER_ID);

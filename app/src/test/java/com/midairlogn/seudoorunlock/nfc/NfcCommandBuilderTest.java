@@ -58,7 +58,7 @@ public class NfcCommandBuilderTest {
         byte[] frame = responseFrame(DEVICE_ID, 0x0D, plainPayload(0, null), false);
         DoorResponse response = NfcCommandBuilder.parseResponse(DEVICE_ID, frame);
         assertTrue(response.isSuccess());
-        assertFalse(response.isExpired());
+        assertFalse(response.isStaleCredential());
         assertNull(response.updatedCredentialHex);
     }
 
@@ -89,26 +89,58 @@ public class NfcCommandBuilderTest {
     }
 
     @Test
-    public void expiredResponseIsReported() {
-        byte[] frame = responseFrame(DEVICE_ID, 0x0D, plainPayload(24, null), false);
+    public void wrongCommandByteIsNeverSuccessEvenWithValidCrc() {
+        byte[] newKey = CryptoVectors.hex(
+            "AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899");
+        byte[] frame = responseFrame(DEVICE_ID, 0x0C, plainPayload(0, newKey), false);
         DoorResponse response = NfcCommandBuilder.parseResponse(DEVICE_ID, frame);
         assertFalse(response.isSuccess());
-        assertTrue(response.isExpired());
+        assertFalse(response.isStaleCredential());
+        assertNull(response.updatedCredentialHex);
     }
 
     @Test
-    public void corruptedCrcIsNeverSuccess() {
-        byte[] frame = responseFrame(DEVICE_ID, 0x0D, plainPayload(0, null), true);
+    public void keyUpdateFrameCarriesTheRotatedKey() {
+        byte[] newKey = CryptoVectors.hex(
+            "00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF");
+        byte[] frame = responseFrame(DEVICE_ID, 0x0D, plainPayload(27, newKey), false);
         DoorResponse response = NfcCommandBuilder.parseResponse(DEVICE_ID, frame);
         assertFalse(response.isSuccess());
-        assertFalse(response.isExpired());
+        assertTrue(response.isStaleCredential());
+        assertEquals(CryptoVectors.hex(newKey), response.updatedCredentialHex);
+    }
+
+    @Test
+    public void expiredAndExhaustedFramesAreStaleButNeverCarryAKey() {
+        byte[] noise = CryptoVectors.hex(
+            "DEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEF");
+        for (int code : new int[]{24, 25, 27}) {
+            byte[] frame = responseFrame(DEVICE_ID, 0x0D, plainPayload(code, noise), false);
+            DoorResponse response = NfcCommandBuilder.parseResponse(DEVICE_ID, frame);
+            assertFalse("code " + code + " must not be success", response.isSuccess());
+            assertTrue("code " + code + " must be stale", response.isStaleCredential());
+            if (code != 27) {
+                assertNull("code " + code + " must not carry a key", response.updatedCredentialHex);
+            }
+        }
+    }
+
+    @Test
+    public void corruptedCrcIsNeverSuccessAndNeverCarriesAKey() {
+        byte[] newKey = CryptoVectors.hex(
+            "AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899");
+        byte[] frame = responseFrame(DEVICE_ID, 0x0D, plainPayload(0, newKey), true);
+        DoorResponse response = NfcCommandBuilder.parseResponse(DEVICE_ID, frame);
+        assertFalse(response.isSuccess());
+        assertFalse(response.isStaleCredential());
+        assertNull(response.updatedCredentialHex);
     }
 
     @Test
     public void garbageFrameIsRejected() {
         DoorResponse shortFrame = NfcCommandBuilder.parseResponse(DEVICE_ID, new byte[]{(byte) 0xB1, 0x0D});
         assertFalse(shortFrame.isSuccess());
-        assertFalse(shortFrame.isExpired());
+        assertFalse(shortFrame.isStaleCredential());
 
         byte[] frame = responseFrame(DEVICE_ID, 0x0D, plainPayload(0, null), false);
         frame[0] = 0x00;

@@ -1,7 +1,6 @@
 package com.midairlogn.seudoorunlock.nfc;
 
 import android.app.Activity;
-import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
 import android.nfc.NdefMessage;
@@ -9,8 +8,10 @@ import android.nfc.NdefRecord;
 import android.nfc.NfcAdapter;
 import android.nfc.Tag;
 import android.nfc.tech.NfcA;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.Parcelable;
 import android.util.Log;
 
 import androidx.core.content.IntentCompat;
@@ -23,18 +24,28 @@ import com.midairlogn.seudoorunlock.model.DoorResponse;
 import com.midairlogn.seudoorunlock.model.NfcActivationStep;
 import com.midairlogn.seudoorunlock.storage.CredentialCache;
 
+import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class NfcUnlockManager {
 
     private static final String TAG = "ZL_NfcManager";
-    private static final int TIMEOUT_MS = 1500;
-    private static final int MAX_RETRIES = 3;
-    private static final int RETRY_DELAY_MS = 200;
+
+    /**
+     * Delivered when the lock never answered on any channel. The UI replaces this
+     * sentinel with a localized instruction to lift the phone and tap the lock again.
+     */
+    public static final String MSG_DOOR_NO_RESPONSE = "zl_msg_door_no_response";
+
     private static final int USER_DATA_START_PAGE = 4;
     private static final int DEFAULT_USER_BYTES = 144;
     private static final int PAGE_SIZE = 4;
@@ -43,9 +54,8 @@ public class NfcUnlockManager {
     private static final int MAX_ACTIVATION_ROUNDS = 8;
 
     public interface NfcCallback {
-        void onSuccess(DoorResponse response);
+        void onSuccess(DoorResponse response, boolean credentialRefreshed);
         void onError(String message);
-        void onExpired();
     }
 
     private NfcAdapter nfcAdapter;
@@ -55,18 +65,24 @@ public class NfcUnlockManager {
     private final Handler mainHandler;
     private volatile NfcCallback pendingCallback;
     /**
-     * Monotonic operation id. Incremented via AtomicInteger after a successful
-     * isProcessing CAS (handleTagDiscovered may run on a binder thread in reader mode
-     * or on the main thread from handleIntent).
+     * Monotonic operation id. A newly arrived tag event increments it, which makes the
+     * in-flight attempt non-current: it gives itself up at its next checkpoint instead
+     * of the new event being swallowed by a busy gate.
      */
     private final AtomicInteger lastOpId = new AtomicInteger(0);
     private boolean readerModeEnabled = false;
     private final AtomicBoolean isProcessing = new AtomicBoolean(false);
 
-    public NfcUnlockManager(Context context, CredentialCache cache) {
+    /** Weakly held activity used for reader-mode toggles during recovery. */
+    private WeakReference<Activity> readerHostRef;
+
+    /** Armed while the recovery loop waits for the stack to re-report the tag. */
+    private final AtomicReference<SynchronousQueue<Tag>> recoveryWaiter = new AtomicReference<>(null);
+
+    public NfcUnlockManager(android.content.Context context, CredentialCache cache) {
         this.cache = cache;
         this.credentialApi = new CredentialApi(cache);
-        this.executor = AppExecutors.getInstance();
+        this.executor = AppExecutors.nfc();
         this.mainHandler = new Handler(Looper.getMainLooper());
         this.nfcAdapter = NfcAdapter.getDefaultAdapter(context);
     }
@@ -76,14 +92,13 @@ public class NfcUnlockManager {
     }
 
     /**
-     * One-shot delivery keyed to an operation generation: the callback is
-     * consumed on the main thread at delivery time, so the app-scoped manager
-     * never retains an activity-backed callback (and through it a destroyed
-     * Activity) after a result has been delivered — yet a callback re-armed by
-     * a relaunching activity mid-flight still receives the result. Results of
-     * an operation superseded by a newer one are dropped: the newer
-     * operation's own delivery owns the UI. isProcessing is cleared BEFORE
-     * posting: the UI callback re-enables reader mode on delivery, and that
+     * One-shot delivery keyed to an operation generation: the callback is consumed on
+     * the main thread at delivery time, so the app-scoped manager never retains an
+     * activity-backed callback (and through it a destroyed Activity) after a result has
+     * been delivered — yet a callback re-armed by a relaunching activity mid-flight
+     * still receives the result. Results of an operation superseded by a newer one are
+     * dropped: the newer operation's own delivery owns the UI. isProcessing is cleared
+     * BEFORE posting: the UI callback re-enables reader mode on delivery, and that
      * re-enable is skipped while isProcessing is still true.
      */
     private void releaseProcessingIfOwner(int opId, AtomicBoolean opFinished) {
@@ -92,7 +107,8 @@ public class NfcUnlockManager {
         }
     }
 
-    private void deliverSuccess(int opId, AtomicBoolean opFinished, DoorResponse response) {
+    private void deliverSuccess(int opId, AtomicBoolean opFinished, DoorResponse response,
+                                boolean credentialRefreshed) {
         releaseProcessingIfOwner(opId, opFinished);
         mainHandler.post(() -> {
             NfcCallback callback = pendingCallback;
@@ -105,7 +121,7 @@ public class NfcUnlockManager {
                 return;
             }
             pendingCallback = null;
-            callback.onSuccess(response);
+            callback.onSuccess(response, credentialRefreshed);
         });
     }
 
@@ -123,23 +139,6 @@ public class NfcUnlockManager {
             }
             pendingCallback = null;
             callback.onError(message);
-        });
-    }
-
-    private void deliverExpired(int opId, AtomicBoolean opFinished) {
-        releaseProcessingIfOwner(opId, opFinished);
-        mainHandler.post(() -> {
-            NfcCallback callback = pendingCallback;
-            if (callback == null) {
-                Log.d(TAG, "Dropping NFC result: no callback registered");
-                return;
-            }
-            if (opId != lastOpId.get()) {
-                Log.d(TAG, "Dropping stale NFC result: superseded by a newer operation");
-                return;
-            }
-            pendingCallback = null;
-            callback.onExpired();
         });
     }
 
@@ -161,19 +160,8 @@ public class NfcUnlockManager {
             return;
         }
         this.pendingCallback = callback;
-        int flags = NfcAdapter.FLAG_READER_NFC_A
-            | NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK
-            | NfcAdapter.FLAG_READER_NO_PLATFORM_SOUNDS;
-        try {
-            nfcAdapter.enableReaderMode(activity, tag -> {
-                handleTagDiscovered(tag);
-            }, flags, null);
-            readerModeEnabled = true;
-            Log.d(TAG, "Reader mode enabled");
-        } catch (RuntimeException e) {
-            readerModeEnabled = false;
-            Log.w(TAG, "Failed to enable reader mode", e);
-        }
+        this.readerHostRef = new WeakReference<>(activity);
+        enableReaderModeNow(activity);
     }
 
     public void disableReaderMode(Activity activity) {
@@ -189,6 +177,47 @@ public class NfcUnlockManager {
         }
     }
 
+    /** Tracks the resumed activity so recovery toggles never hold a destroyed one. */
+    public void attachReaderHost(Activity activity) {
+        readerHostRef = new WeakReference<>(activity);
+    }
+
+    public void detachReaderHost(Activity activity) {
+        Activity host = readerHostRef != null ? readerHostRef.get() : null;
+        if (host == activity) {
+            readerHostRef = null;
+        }
+    }
+
+    private void enableReaderModeNow(Activity activity) {
+        int flags = NfcAdapter.FLAG_READER_NFC_A
+            | NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK
+            | NfcAdapter.FLAG_READER_NO_PLATFORM_SOUNDS;
+        Bundle options = new Bundle();
+        // Presence checks probe the tag between commands and can disturb the custom
+        // exchange while the lock acts; stretch the interval to leave the field alone.
+        options.putInt(NfcAdapter.EXTRA_READER_PRESENCE_CHECK_DELAY,
+            NfcOpenPolicy.PRESENCE_CHECK_DELAY_MS);
+        try {
+            nfcAdapter.enableReaderMode(activity, this::onReaderModeTagDiscovered, flags, options);
+            readerModeEnabled = true;
+            Log.d(TAG, "Reader mode enabled");
+        } catch (RuntimeException e) {
+            readerModeEnabled = false;
+            Log.w(TAG, "Failed to enable reader mode", e);
+        }
+    }
+
+    private void onReaderModeTagDiscovered(Tag tag) {
+        // While the recovery loop waits for the stack to re-report the tag, hand the
+        // event straight to it instead of starting another pipeline run.
+        SynchronousQueue<Tag> waiter = recoveryWaiter.get();
+        if (waiter != null && waiter.offer(tag)) {
+            return;
+        }
+        handleTagDiscovered(tag, 0, NfcTagSource.READER_MODE);
+    }
+
     public boolean handleIntent(Intent intent, NfcCallback callback) {
         pendingCallback = callback;
         if (intent == null) return false;
@@ -198,134 +227,252 @@ public class NfcUnlockManager {
             || NfcAdapter.ACTION_NDEF_DISCOVERED.equals(action)) {
             Tag tag = IntentCompat.getParcelableExtra(intent, NfcAdapter.EXTRA_TAG, Tag.class);
             if (tag != null) {
-                return handleTagDiscovered(tag);
+                // The NDEF dispatch already carries the parsed tag contents: resolving
+                // the device id from the intent keeps the unlock command as the first
+                // thing sent to the tag on this channel.
+                int preParsedDeviceId = extractDeviceIdFromIntent(intent);
+                return handleTagDiscovered(tag, preParsedDeviceId, NfcTagSource.INTENT);
             }
         }
         return false;
     }
 
-    private boolean handleTagDiscovered(Tag tag) {
-        // One-shot delivery consumes the callback after a result; between
-        // consumption and the UI-side re-arm a tap would unlock the door
-        // with no listener to show the outcome. Ignore those taps instead.
+    private boolean handleTagDiscovered(Tag tag, int preParsedDeviceId, NfcTagSource source) {
+        // One-shot delivery consumes the callback after a result; between consumption
+        // and the UI-side re-arm a tap would unlock the door with no listener to show
+        // the outcome. Ignore those taps instead.
         if (pendingCallback == null) {
             Log.d(TAG, "No callback registered, ignoring tag discovery");
             return false;
         }
 
-        if (!isProcessing.compareAndSet(false, true)) {
-            Log.d(TAG, "Already processing a tag, skipping");
-            return false;
-        }
         final int opId = lastOpId.incrementAndGet();
+        isProcessing.set(true);
         final AtomicBoolean opFinished = new AtomicBoolean(false);
 
+        executor.execute(() -> runTagPipeline(tag, preParsedDeviceId, source, opId, opFinished));
+        return true;
+    }
+
+    private void runTagPipeline(Tag tag, int preParsedDeviceId, NfcTagSource source,
+                                int opId, AtomicBoolean opFinished) {
+        try {
+            AttemptResult first = attemptOnTag(tag, preParsedDeviceId, source, opId, opFinished);
+            if (first.delivered) return;
+            if (!isCurrent(opId)) return;
+
+            // The lock did not answer. Toggling the reader off and on forces the NFC
+            // stack to re-evaluate the tag that is still in the field (most stacks do
+            // not re-report a present tag on their own), yielding a clean channel to
+            // retry on without the user lifting the phone.
+            Tag recovered = awaitRecoveredTag(opId);
+            if (recovered == null) {
+                deliverError(opId, opFinished, MSG_DOOR_NO_RESPONSE);
+                return;
+            }
+            Log.d(TAG, "Tag re-reported on a clean channel, retrying");
+            AttemptResult second = attemptOnTag(recovered, first.deviceId, NfcTagSource.RECOVERY, opId, opFinished);
+            if (!second.delivered) {
+                deliverError(opId, opFinished, MSG_DOOR_NO_RESPONSE);
+            }
+        } catch (NfcSupersedException e) {
+            Log.d(TAG, "NFC attempt superseded by a newer tag event, giving up");
+        } finally {
+            releaseProcessingIfOwner(opId, opFinished);
+        }
+    }
+
+    private AttemptResult attemptOnTag(Tag tag, int preParsedDeviceId, NfcTagSource source,
+                                       int opId, AtomicBoolean opFinished) throws NfcSupersedException {
         NfcA nfcA = NfcA.get(tag);
         if (nfcA == null) {
             deliverError(opId, opFinished, "Not an NFC-A tag");
-            return true;
+            return new AttemptResult(true, 0);
         }
+        int deviceId = 0;
+        try {
+            nfcA.connect();
+            nfcA.setTimeout(NfcOpenPolicy.commandTimeoutMs(source, 0));
+            abortIfSuperseded(opId);
 
-        executor.execute(() -> {
-            final boolean[] continuingActivation = new boolean[]{false};
-            try {
-                nfcA.connect();
-                nfcA.setTimeout(TIMEOUT_MS);
+            deviceId = preParsedDeviceId != 0 ? preParsedDeviceId : readDeviceIdFromTag(nfcA);
+            abortIfSuperseded(opId);
 
-                int deviceId = readDeviceIdFromTag(nfcA);
-                int cachedDeviceId = cache.getDeviceId();
-                String credentialHex = cache.getCredentialHex();
-                int projectId = getEffectiveProjectId();
+            if (deviceId == 0) {
+                deliverError(opId, opFinished, "NFC tag missing device_id");
+                return new AttemptResult(true, 0);
+            }
 
-                if (deviceId == 0) {
-                    deliverError(opId, opFinished, "NFC tag missing device_id");
-                    return;
-                }
-
-                if (cachedDeviceId != 0 && cachedDeviceId != deviceId) {
-                    Log.w(TAG, "NFC tag device_id differs from cache: tag=" + deviceId
-                        + " cache=" + cachedDeviceId);
-                    if (cache.requiresDigitalCredentialActivation()) {
-                        deliverError(opId, opFinished, "NFC tag device_id does not match cached door lock");
-                        return;
-                    }
-                }
-
+            int cachedDeviceId = cache.getDeviceId();
+            if (cachedDeviceId != 0 && cachedDeviceId != deviceId) {
+                Log.w(TAG, "NFC tag device_id differs from cache: tag=" + deviceId
+                    + " cache=" + cachedDeviceId);
                 if (cache.requiresDigitalCredentialActivation()) {
-                    nfcA.close();
-                    continuingActivation[0] = true;
-                    activateDigitalCredential(tag, deviceId, opId, opFinished);
-                    return;
-                }
-
-                if (credentialHex.isEmpty()) {
-                    deliverError(opId, opFinished, "No credentials cached");
-                    return;
-                }
-
-                byte[] command = NfcCommandBuilder.buildCommand(deviceId, credentialHex, projectId);
-                if (command == null) {
-                    deliverError(opId, opFinished, "Failed to build NFC command");
-                    return;
-                }
-
-                DoorResponse lastResponse = null;
-                for (int attempt = 0; attempt < MAX_RETRIES; attempt++) {
-                    try {
-                        byte[] response = nfcA.transceive(command);
-                        if (response != null) {
-                            lastResponse = NfcCommandBuilder.parseResponse(deviceId, response);
-                            Log.d(TAG, "Attempt " + attempt + " result: " + lastResponse.resultCode);
-
-                            if (lastResponse.isSuccess()) {
-                                if (lastResponse.updatedCredentialHex != null
-                                    && lastResponse.updatedCredentialHex.matches("^[0-9A-F]{64}$")) {
-                                    Log.d(TAG, "NFC returned updated credential, saving");
-                                    cache.saveDoorLock(deviceId, cache.getBleMac(),
-                                        lastResponse.updatedCredentialHex, cache.getCredentialId());
-                                }
-                                final DoorResponse resp = lastResponse;
-                                deliverSuccess(opId, opFinished, resp);
-                                return;
-                            }
-
-                            if (lastResponse.isExpired()) {
-                                reSyncWithServer();
-                                deliverExpired(opId, opFinished);
-                                return;
-                            }
-                        }
-                    } catch (Exception e) {
-                        Log.w(TAG, "Transceive attempt " + attempt + " failed", e);
-                    }
-
-                    if (attempt < MAX_RETRIES - 1) {
-                        try {
-                            Thread.sleep(RETRY_DELAY_MS);
-                        } catch (InterruptedException ignored) {}
-                    }
-                }
-
-                final DoorResponse resp = lastResponse;
-                deliverError(opId, opFinished, resp != null ? resp.getErrorMessage() : "NFC communication failed");
-
-            } catch (Exception e) {
-                Log.e(TAG, "NFC error", e);
-                deliverError(opId, opFinished, "NFC error: " + e.getMessage());
-            } finally {
-                try {
-                    nfcA.close();
-                } catch (Exception ignored) {}
-                if (!continuingActivation[0]) {
-                    releaseProcessingIfOwner(opId, opFinished);
+                    deliverError(opId, opFinished, "NFC tag device_id does not match cached door lock");
+                    return new AttemptResult(true, 0);
                 }
             }
-        });
-        return true;
+
+            if (cache.requiresDigitalCredentialActivation()) {
+                runActivation(nfcA, deviceId, opId, opFinished);
+                return new AttemptResult(true, deviceId);
+            }
+
+            String credentialHex = cache.getCredentialHex();
+            if (credentialHex.isEmpty()) {
+                deliverError(opId, opFinished, "No credentials cached");
+                return new AttemptResult(true, deviceId);
+            }
+
+            openDoorInSession(nfcA, deviceId, credentialHex, getEffectiveProjectId(), source, opId, opFinished);
+            return new AttemptResult(true, deviceId);
+        } catch (NfcSupersedException e) {
+            throw e;
+        } catch (NfcCommException e) {
+            // Communication-level failure: the lock or tag did not answer. The pipeline
+            // decides whether to recover; never surfaced as a terminal error directly.
+            Log.w(TAG, "Door lock did not answer: " + e.getMessage());
+            return new AttemptResult(false, deviceId != 0 ? deviceId : preParsedDeviceId);
+        } catch (Exception e) {
+            // Connection or tag-read failures are communication-level failures too.
+            Log.w(TAG, "Tag communication failed: " + e.getMessage());
+            return new AttemptResult(false, deviceId != 0 ? deviceId : preParsedDeviceId);
+        } finally {
+            try {
+                nfcA.close();
+            } catch (Exception ignored) {}
+        }
+    }
+
+    /**
+     * Runs the open-command rounds inside one tag session. When the lock reports a
+     * stale credential (24/25/27) the credential is refreshed — preferring the key the
+     * lock hands over in the response frame for code 27, otherwise an online refresh —
+     * and the command is re-sent within the same session, so a second tap is not
+     * required.
+     */
+    private void openDoorInSession(NfcA nfcA, int deviceId, String credentialHex, int projectId,
+                                   NfcTagSource source, int opId, AtomicBoolean opFinished)
+            throws NfcCommException, NfcSupersedException {
+        final long sessionRevision = cache.getSessionRevision();
+        String currentCredential = credentialHex;
+        boolean refreshedCredential = false;
+
+        for (int round = 0; round < NfcOpenPolicy.MAX_OPEN_ROUNDS; round++) {
+            abortIfSuperseded(opId);
+            nfcA.setTimeout(NfcOpenPolicy.commandTimeoutMs(source, round));
+
+            byte[] command = NfcCommandBuilder.buildCommand(deviceId, currentCredential, projectId);
+            if (command == null) {
+                deliverError(opId, opFinished, "Failed to build NFC command");
+                return;
+            }
+
+            DoorResponse resp = transceiveUntilValid(nfcA, deviceId, command, opId);
+            if (resp == null) {
+                throw new NfcCommException("no valid response after retries");
+            }
+
+            Log.d(TAG, "Round " + round + " result: " + resp.resultCode
+                + " crcValid=" + resp.crcValid);
+
+            if (resp.isSuccess()) {
+                persistRotatedKey(sessionRevision, deviceId, resp.updatedCredentialHex);
+                deliverSuccess(opId, opFinished, resp, refreshedCredential);
+                return;
+            }
+
+            if (resp.isStaleCredential()) {
+                String next = resolveStaleCredential(sessionRevision, deviceId, resp,
+                    currentCredential, opId, opFinished);
+                if (next == null) return;
+                currentCredential = next;
+                refreshedCredential = true;
+                continue;
+            }
+
+            if (resp.resultCode == NfcOpenPolicy.RESULT_BUSY) {
+                continue;
+            }
+
+            deliverError(opId, opFinished, resp.getErrorMessage());
+            return;
+        }
+
+        deliverError(opId, opFinished, "NFC communication failed");
+    }
+
+    /** Sends one command until a CRC-valid response arrives; null when attempts are spent. */
+    private DoorResponse transceiveUntilValid(NfcA nfcA, int deviceId, byte[] command, int opId)
+            throws NfcSupersedException {
+        Exception lastFailure = null;
+        for (int attempt = 0; attempt < NfcOpenPolicy.COMMAND_ATTEMPTS; attempt++) {
+            abortIfSuperseded(opId);
+            try {
+                byte[] response = nfcA.transceive(command);
+                if (response != null && response.length > 0) {
+                    DoorResponse resp = NfcCommandBuilder.parseResponse(deviceId, response);
+                    if (resp.crcValid) return resp;
+                    Log.w(TAG, "Attempt " + attempt + ": response failed the CRC check, retrying");
+                } else {
+                    Log.w(TAG, "Attempt " + attempt + ": empty response");
+                }
+            } catch (Exception e) {
+                lastFailure = e;
+                Log.w(TAG, "Transceive attempt " + attempt + " failed", e);
+            }
+            if (attempt < NfcOpenPolicy.COMMAND_ATTEMPTS - 1) {
+                sleepQuietly(NfcOpenPolicy.RETRY_GAP_MS);
+            }
+        }
+        if (lastFailure != null) {
+            Log.w(TAG, "Door lock did not answer", lastFailure);
+        }
+        return null;
+    }
+
+    private String resolveStaleCredential(long sessionRevision, int deviceId, DoorResponse resp,
+                                          String currentCredential, int opId, AtomicBoolean opFinished)
+            throws NfcSupersedException {
+        // For code 27 the lock hands over its current chain key in the same response
+        // frame — retry immediately without a network round-trip.
+        if (resp.resultCode == 27 && resp.updatedCredentialHex != null) {
+            persistRotatedKey(sessionRevision, deviceId, resp.updatedCredentialHex);
+            return resp.updatedCredentialHex;
+        }
+        try {
+            abortIfSuperseded(opId);
+            String refreshed = credentialApi.refreshCredentialSync(resp.resultCode, currentCredential);
+            abortIfSuperseded(opId);
+            return refreshed;
+        } catch (Exception e) {
+            Log.w(TAG, "In-session credential refresh failed", e);
+            deliverError(opId, opFinished, "Credential update failed: " + e.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * The lock has already rotated to this key, so it must be kept even if this attempt
+     * ends up superseded — dropping it would force a refresh on the next tap.
+     */
+    private void persistRotatedKey(long sessionRevision, int deviceId, String credentialHex) {
+        if (credentialHex == null) return;
+        if (!cache.isSessionRevision(sessionRevision)) {
+            Log.w(TAG, "Skipping rotated key persist: signed-in account changed");
+            return;
+        }
+        cache.saveDoorLock(deviceId, cache.getBleMac(), credentialHex, cache.getCredentialId());
+        Log.d(TAG, "Persisted rotated chain key");
     }
 
     public void onDestroy() {
         pendingCallback = null;
+        // Invalidate any in-flight attempt; its next checkpoint gives it up.
+        lastOpId.incrementAndGet();
+        recoveryWaiter.set(null);
+        readerHostRef = null;
+        isProcessing.set(false);
     }
 
     private int readDeviceIdFromTag(NfcA nfcA) throws Exception {
@@ -334,19 +481,54 @@ public class NfcUnlockManager {
         if (ndefBytes == null) return 0;
 
         NdefMessage message = new NdefMessage(ndefBytes);
+        return deviceIdFromNdef(message);
+    }
+
+    @SuppressWarnings("deprecation")
+    private static Parcelable[] getNdefMessages(Intent intent) {
+        try {
+            return intent.getParcelableArrayExtra(NfcAdapter.EXTRA_NDEF_MESSAGES);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** Device id from the intent's already-parsed NDEF or URI, avoiding a tag re-read. */
+    static int extractDeviceIdFromIntent(Intent intent) {
+        Parcelable[] messages = getNdefMessages(intent);
+        if (messages != null) {
+            for (Parcelable parcelable : messages) {
+                if (parcelable instanceof NdefMessage) {
+                    int id = deviceIdFromNdef((NdefMessage) parcelable);
+                    if (id != 0) return id;
+                }
+            }
+        }
+        Uri data = intent.getData();
+        if (data != null) {
+            return parseDoorUriDeviceId(data);
+        }
+        return 0;
+    }
+
+    private static int deviceIdFromNdef(NdefMessage message) {
+        if (message == null) return 0;
         for (NdefRecord record : message.getRecords()) {
             String payload = decodeRecordPayload(record).trim();
             if (payload.startsWith("http://") || payload.startsWith("https://")) {
-                Uri uri = Uri.parse(payload);
-                String value = uri.getQueryParameter("d");
-                if (value == null || value.isEmpty()) {
-                    value = uri.getQueryParameter("device_id");
-                }
-                int deviceId = parsePositiveInt(value);
-                if (deviceId != 0) return deviceId;
+                int id = parseDoorUriDeviceId(Uri.parse(payload));
+                if (id != 0) return id;
             }
         }
         return 0;
+    }
+
+    private static int parseDoorUriDeviceId(Uri uri) {
+        String value = uri.getQueryParameter("d");
+        if (value == null || value.isEmpty()) {
+            value = uri.getQueryParameter("device_id");
+        }
+        return parsePositiveInt(value);
     }
 
     private static byte[] readBytes(NfcA nfcA, int startPage, int byteCount) throws Exception {
@@ -436,18 +618,44 @@ public class NfcUnlockManager {
         }
     }
 
-    private void reSyncWithServer() {
-        Log.d(TAG, "Re-syncing credential with server after expired code");
-        credentialApi.syncCredential(cache.getCredentialId(), new CredentialApi.SyncCallback() {
-            @Override
-            public void onSuccess(com.midairlogn.seudoorunlock.model.DoorLockInfo info) {
-                Log.d(TAG, "Server credential re-synced after NFC expired");
+    /**
+     * Recovery: toggle the reader off and on to force the NFC stack to re-evaluate the
+     * tag still present in the field, waiting a short window each round for the
+     * re-reported tag. Returns the tag on success, or null when no round produced one.
+     */
+    private Tag awaitRecoveredTag(int opId) {
+        Activity host = readerHostRef != null ? readerHostRef.get() : null;
+        if (host == null || host.isFinishing() || host.isDestroyed()) {
+            return null;
+        }
+        final Activity activity = host;
+
+        for (int round = 0; round < NfcOpenPolicy.RECOVERY_ROUNDS; round++) {
+            if (!isCurrent(opId)) return null;
+
+            SynchronousQueue<Tag> waiter = new SynchronousQueue<>();
+            recoveryWaiter.set(waiter);
+            try {
+                mainHandler.post(() -> disableReaderMode(activity));
+                sleepQuietly(NfcOpenPolicy.RECOVERY_TOGGLE_GAP_MS);
+                mainHandler.post(() -> {
+                    if (!activity.isFinishing() && !activity.isDestroyed()) {
+                        enableReaderModeNow(activity);
+                    }
+                });
+                Tag recovered = waiter.poll(NfcOpenPolicy.RECOVERY_DISCOVERY_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                if (recovered != null) return recovered;
+                Log.d(TAG, "Recovery round " + (round + 1) + ": tag not re-reported");
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return null;
+            } finally {
+                // If onTagDiscovered completes this waiter right after the give-up,
+                // offer() fails and the tag falls through to a normal pipeline run.
+                recoveryWaiter.compareAndSet(waiter, null);
             }
-            @Override
-            public void onError(String message) {
-                Log.w(TAG, "Server credential re-sync failed: " + message);
-            }
-        });
+        }
+        return null;
     }
 
     private int getEffectiveProjectId() {
@@ -467,118 +675,144 @@ public class NfcUnlockManager {
             || (projectId == ApiClient.PROJECT_ID && appId == ApiClient.APP_ID);
     }
 
-    private void activateDigitalCredential(Tag tag, int deviceId, int opId, AtomicBoolean opFinished) {
-        int projectId = getEffectiveProjectId();
-        int appId = getEffectiveAppId();
+    /**
+     * Digital-key activation (command/create → transceive → command/parse) executed on
+     * the already-open tag session.
+     */
+    private void runActivation(NfcA nfcA, int deviceId, int opId, AtomicBoolean opFinished)
+            throws NfcCommException, NfcSupersedException {
         CredentialApi activationApi = new CredentialApi(cache);
+        final long sessionRevision = cache.getSessionRevision();
+        try {
+            abortIfSuperseded(opId);
+            nfcA.setTimeout(ACTIVATION_TIMEOUT_MS);
 
-        // Step 1: Resolve project IDs if missing or still using legacy defaults
-        if (shouldResolveProjectIds()) {
-            activationApi.fetchProjectByDeviceId(deviceId,
-                new CredentialApi.ActivationCallback() {
-                    @Override
-                    public void onSuccess(NfcActivationStep step) {
-                        proceedWithCredentialLookup(tag, deviceId, getEffectiveProjectId(), getEffectiveAppId(), activationApi, opId, opFinished);
+            // The tag itself must carry the lock being activated for.
+            int tagDeviceId = readDeviceIdFromTag(nfcA);
+            if (tagDeviceId != deviceId) {
+                deliverError(opId, opFinished, "NFC tag device_id=" + tagDeviceId
+                    + " does not match cached door lock " + deviceId);
+                return;
+            }
+
+            if (shouldResolveProjectIds()) {
+                try {
+                    activationApi.fetchProjectIdsSync(deviceId);
+                } catch (Exception e) {
+                    Log.w(TAG, "Project lookup failed during activation, using defaults: " + e.getMessage());
+                }
+            }
+            int projectId = getEffectiveProjectId();
+            int appId = getEffectiveAppId();
+
+            NfcActivationStep credentialStep =
+                activationApi.findOrCreateDigitalCredentialSync(deviceId, projectId, appId);
+            String credentialId = credentialStep.credentialId;
+            if (credentialId == null || credentialId.isEmpty()) {
+                deliverError(opId, opFinished, "Server did not return credential ID");
+                return;
+            }
+
+            NfcActivationStep currentStep =
+                activationApi.startNfcActivationSync(deviceId, credentialId, projectId, appId);
+
+            for (int round = 0; round < MAX_ACTIVATION_ROUNDS; round++) {
+                abortIfSuperseded(opId);
+
+                if (currentStep.isComplete()) {
+                    String credentialHex = currentStep.credentialHex;
+                    if (credentialHex == null || credentialHex.isEmpty()) {
+                        deliverError(opId, opFinished, "Activation did not return local credential");
+                        return;
                     }
-                    @Override
-                    public void onError(String message) {
-                        Log.w(TAG, "fetchProjectByDeviceId failed: " + message + ", using defaults");
-                        proceedWithCredentialLookup(tag, deviceId, projectId, appId, activationApi, opId, opFinished);
+                    if (cache.isSessionRevision(sessionRevision)) {
+                        cache.saveDoorLock(deviceId, cache.getBleMac(), credentialHex,
+                            parseCredentialId(currentStep.credentialId, cache.getCredentialId()),
+                            projectId, appId);
                     }
-                });
-        } else {
-            proceedWithCredentialLookup(tag, deviceId, projectId, appId, activationApi, opId, opFinished);
+                    deliverSuccess(opId, opFinished, null, false);
+                    return;
+                }
+
+                List<String> responses = new ArrayList<>();
+                for (String packet : currentStep.packets) {
+                    abortIfSuperseded(opId);
+                    byte[] request = CryptoUtils.hexToBytes(packet);
+                    byte[] response = transceiveOnce(nfcA, request);
+                    responses.add(CryptoUtils.bytesToHex(response));
+                }
+
+                currentStep = activationApi.submitActivationResponsesSync(currentStep, responses,
+                    "nfc", projectId, appId);
+            }
+
+            deliverError(opId, opFinished, "NFC activation round limit exceeded");
+        } catch (NfcSupersedException e) {
+            throw e;
+        } catch (Exception e) {
+            Log.e(TAG, "NFC activation error", e);
+            deliverError(opId, opFinished, "NFC activation error: " + e.getMessage());
         }
     }
 
-    private void proceedWithCredentialLookup(Tag tag, int deviceId, int projectId, int appId,
-                                              CredentialApi activationApi, int opId, AtomicBoolean opFinished) {
-        // Step 2: Find or create digital credential
-        activationApi.findOrCreateDigitalCredential(deviceId, projectId, appId,
-            new CredentialApi.ActivationCallback() {
-                @Override
-                public void onSuccess(NfcActivationStep step) {
-                    String credentialId = step.credentialId;
-                    if (credentialId == null || credentialId.isEmpty()) {
-                        deliverError(opId, opFinished, "Server did not return credential ID");
-                        return;
-                    }
-                    proceedWithNfcActivation(tag, deviceId, credentialId, projectId, appId, activationApi, opId, opFinished);
-                }
-                @Override
-                public void onError(String message) {
-                    deliverError(opId, opFinished, "Credential lookup failed: " + message);
-                }
-            });
+    private byte[] transceiveOnce(NfcA nfcA, byte[] request) throws NfcCommException {
+        try {
+            byte[] response = nfcA.transceive(request);
+            if (response == null || response.length == 0) {
+                throw new NfcCommException("Door lock returned no activation response");
+            }
+            return response;
+        } catch (NfcCommException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new NfcCommException(e.getMessage() != null ? e.getMessage() : "transceive failed");
+        }
     }
 
-    private void proceedWithNfcActivation(Tag tag, int deviceId, String credentialId,
-                                            int projectId, int appId,
-                                            CredentialApi activationApi, int opId, AtomicBoolean opFinished) {
-        executor.execute(() -> {
-            NfcA nfcA = null;
-            try {
-                NfcActivationStep step = activationApi.startNfcActivationSync(deviceId, credentialId,
-                    projectId, appId);
+    private boolean isCurrent(int opId) {
+        return opId == lastOpId.get();
+    }
 
-                nfcA = NfcA.get(tag);
-                if (nfcA == null) {
-                    deliverError(opId, opFinished, "Not an NFC-A tag");
-                    return;
-                }
-                nfcA.connect();
-                nfcA.setTimeout(ACTIVATION_TIMEOUT_MS);
+    private void abortIfSuperseded(int opId) throws NfcSupersedException {
+        if (!isCurrent(opId)) {
+            throw new NfcSupersedException();
+        }
+    }
 
-                int tagDeviceId = readDeviceIdFromTag(nfcA);
-                if (tagDeviceId != deviceId) {
-                    throw new Exception("NFC tag device_id=" + tagDeviceId
-                        + " does not match cached door lock " + deviceId);
-                }
-
-                NfcActivationStep currentStep = step;
-                for (int round = 0; round < MAX_ACTIVATION_ROUNDS; round++) {
-                    if (currentStep.isComplete()) {
-                        String credentialHex = currentStep.credentialHex;
-                        if (credentialHex == null || credentialHex.isEmpty()) {
-                            throw new Exception("Activation did not return local credential");
-                        }
-                        cache.saveDoorLock(deviceId, cache.getBleMac(),
-                            credentialHex, parseCredentialId(currentStep.credentialId, cache.getCredentialId()),
-                            projectId, appId);
-                        nfcA.close();
-                        deliverSuccess(opId, opFinished, null);
-                        return;
-                    }
-
-                    java.util.List<String> responses = new java.util.ArrayList<>();
-                    for (String packet : currentStep.packets) {
-                        byte[] request = CryptoUtils.hexToBytes(packet);
-                        byte[] response = nfcA.transceive(request);
-                        if (response == null || response.length == 0) {
-                            throw new Exception("Door lock returned no activation response");
-                        }
-                        responses.add(CryptoUtils.bytesToHex(response));
-                    }
-
-                    currentStep = activationApi.submitActivationResponsesSync(currentStep, responses,
-                        "nfc", projectId, appId);
-                }
-
-                throw new Exception("NFC activation round limit exceeded");
-            } catch (Exception e) {
-                Log.e(TAG, "NFC activation error", e);
-                deliverError(opId, opFinished, "NFC activation error: " + e.getMessage());
-            } finally {
-                if (nfcA != null) {
-                    try { nfcA.close(); } catch (Exception ignored) {}
-                }
-                releaseProcessingIfOwner(opId, opFinished);
-            }
-        });
+    private static void sleepQuietly(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private static int parseCredentialId(String credentialId, int fallback) {
         if (credentialId == null || credentialId.isEmpty()) return fallback;
-        try { return Integer.parseInt(credentialId); } catch (NumberFormatException e) { return fallback; }
+        try {
+            return Integer.parseInt(credentialId);
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+
+    private static final class AttemptResult {
+        final boolean delivered;
+        final int deviceId;
+
+        AttemptResult(boolean delivered, int deviceId) {
+            this.delivered = delivered;
+            this.deviceId = deviceId;
+        }
+    }
+
+    /** Recoverable communication failure: the lock or tag did not answer. */
+    private static final class NfcCommException extends Exception {
+        NfcCommException(String message) { super(message); }
+    }
+
+    /** Checkpoint signal: a newer tag event superseded this attempt. */
+    private static final class NfcSupersedException extends Exception {
+        NfcSupersedException() { super("superseded by a newer tag event"); }
     }
 }
