@@ -539,15 +539,31 @@ public class BleUnlockManager {
         Log.d(TAG, "Lock reported stale credential (code " + staleCode + "), refreshing");
         try {
             String refreshed = null;
+            boolean lockRefetched = false;
             if (staleCode == RESULT_NEED_KEY_UPDATE) {
                 try {
                     refreshed = refetchCredentialFromLock(deviceId);
+                    lockRefetched = true;
                 } catch (Exception lockErr) {
                     Log.w(TAG, "Lock-side credential refetch failed, refreshing online", lockErr);
                 }
             }
             if (refreshed == null) {
                 refreshed = credentialApi.refreshCredentialSync(staleCode, attemptedCredential);
+            } else {
+                // The lock-provided key is authoritative; reconcile only metadata.
+                credentialApi.syncCredentialMetadata(cache.getCredentialId(),
+                    new CredentialApi.SyncCallback() {
+                        @Override
+                        public void onSuccess(com.midairlogn.seudoorunlock.model.DoorLockInfo info) {
+                            Log.d(TAG, "Credential metadata re-synced with server");
+                        }
+
+                        @Override
+                        public void onError(String message) {
+                            Log.w(TAG, "Credential metadata re-sync failed: " + message);
+                        }
+                    });
             }
 
             BleResponse retry = performOpenSequence(deviceId, projectId, refreshed);

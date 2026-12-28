@@ -48,6 +48,7 @@ import com.midairlogn.seudoorunlock.SettingsActivity;
 import com.midairlogn.seudoorunlock.UnlockManagerHolder;
 import com.midairlogn.seudoorunlock.api.AuthApi;
 import com.midairlogn.seudoorunlock.api.CredentialApi;
+import com.midairlogn.seudoorunlock.api.CredentialRefreshPolicy;
 import com.midairlogn.seudoorunlock.ble.BleUnlockManager;
 import com.midairlogn.seudoorunlock.model.DoorLockInfo;
 import com.midairlogn.seudoorunlock.model.DoorResponse;
@@ -58,6 +59,7 @@ public class MainActivity extends AppCompatActivity {
 
     private static final String TAG = "ZL_Main";
     private static final String PREF_SELECTED_METHOD = "selected_method";
+    private static final String PREF_LAST_AUTO_REFRESH = "last_auto_refresh_attempt";
     private static final String METHOD_NFC = "nfc";
     private static final String METHOD_BLE = "ble";
     private static final long AUTO_CLOSE_DELAY_MS = 3_000;
@@ -895,7 +897,41 @@ public class MainActivity extends AppCompatActivity {
                     && !getNfcManager().isProcessing() && !getBleManager().isProcessing()) {
                 updateStatusDisplay();
             }
+            maybeAutoRefreshCredential();
         }
+    }
+
+    /**
+     * Silent background refresh when the stored credential has not been confirmed with
+     * the server for a full staleness window. Rate limited and skipped while an unlock
+     * is in progress; failures are logged only — the in-session refresh on the next tap
+     * covers the rest.
+     */
+    private void maybeAutoRefreshCredential() {
+        if (isBusy || getNfcManager().isProcessing() || getBleManager().isProcessing()) return;
+        if (!cache.hasDoorLock() || !cache.hasOfflineCredential() || cache.getSessionSecret().isEmpty()) return;
+
+        long now = System.currentTimeMillis();
+        long lastAttempt = prefs.getLong(PREF_LAST_AUTO_REFRESH, 0L);
+        if (!CredentialRefreshPolicy.shouldAutoRefresh(cache.getUpdatedAt(), lastAttempt, now)) return;
+
+        prefs.edit().putLong(PREF_LAST_AUTO_REFRESH, now).apply();
+        Log.d(TAG, "Credential is stale, refreshing silently");
+        getCredentialApi().refreshCredentialAsync(new CredentialApi.SyncCallback() {
+            @Override
+            public void onSuccess(DoorLockInfo info) {
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    updateDetailInfo();
+                    showToast(R.string.credential_refreshed_auto, Toast.LENGTH_SHORT);
+                });
+            }
+
+            @Override
+            public void onError(String message) {
+                Log.w(TAG, "Silent credential refresh skipped: " + message);
+            }
+        });
     }
 
     private boolean hasAllPermissions() {

@@ -169,11 +169,6 @@ public class CredentialCache {
         return getDeviceId() > 0 && !hasOfflineCredential() && !getSessionSecret().isEmpty();
     }
 
-    public boolean needsRefresh() {
-        long elapsed = System.currentTimeMillis() - getUpdatedAt();
-        return elapsed > 24 * 60 * 60 * 1000; // 24 hours
-    }
-
     public void clear() {
         sessionRevision.incrementAndGet();
         securePrefs.remove(KEY_PHONE);

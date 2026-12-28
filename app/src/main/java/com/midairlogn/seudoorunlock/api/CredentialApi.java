@@ -61,6 +61,7 @@ public class CredentialApi {
     public void syncDoorLockInfo(SyncCallback callback) {
         executor.execute(() -> {
             try {
+                long sessionRevision = cache.getSessionRevision();
                 String serverUrl = ApiClient.normalizeServerUrl(cache.getServerUrl());
                 if (serverUrl.isEmpty()) {
                     mainHandler.post(() -> callback.onError("No server URL"));
@@ -148,8 +149,12 @@ public class CredentialApi {
                     }
                 }
 
+                // Only a credential actually delivered by the server confirms freshness;
+                // falling back to the stored one must not advance the timestamp, or the
+                // staleness gate never triggers again.
+                boolean credentialFromServer = credential.matches("^[0-9A-Fa-f]{64}$");
                 String normalizedCredential = credential.toUpperCase(java.util.Locale.ROOT);
-                if (!normalizedCredential.matches("^[0-9A-F]{64}$")) {
+                if (!credentialFromServer) {
                     Log.d(TAG, "No offline credential returned; caching activation-pending lock");
                     // An incomplete response must not erase a usable credential
                     // already provisioned for this same physical lock.
@@ -158,6 +163,11 @@ public class CredentialApi {
                     } else {
                         normalizedCredential = "";
                     }
+                }
+
+                if (!cache.isSessionRevision(sessionRevision)) {
+                    mainHandler.post(() -> callback.onError("Signed-in account changed"));
+                    return;
                 }
 
                 String effectiveBleMac = !bleMac.isEmpty() ? bleMac
@@ -169,7 +179,9 @@ public class CredentialApi {
                     double battery = info.doorLock != null ? info.doorLock.batteryLevel : 100;
                     cache.saveAccommodationInfo(info.accommodation.getDisplayName(), battery);
                 }
-                cache.updateTimestamp();
+                if (credentialFromServer) {
+                    cache.updateTimestamp();
+                }
 
                 mainHandler.post(() -> callback.onSuccess(info));
 
@@ -257,7 +269,13 @@ public class CredentialApi {
         }
     }
 
-    public void syncCredential(int credentialId, SyncCallback callback) {
+    /**
+     * Metadata-only re-sync used after the lock hands over a rotated credential. The
+     * lock-provided key is authoritative and must not be overwritten with whatever the
+     * server currently returns (a re-read can race the server and regress to an older
+     * key), but the credential id and BLE address may have been updated server-side.
+     */
+    public void syncCredentialMetadata(int credentialId, SyncCallback callback) {
         executor.execute(() -> {
             try {
                 String serverUrl = ApiClient.normalizeServerUrl(cache.getServerUrl());
@@ -268,37 +286,34 @@ public class CredentialApi {
 
                 int projectId = cache.getProjectId();
                 int appId = cache.getAppId();
-
-                int cachedDeviceId = cache.getDeviceId();
-                if (cachedDeviceId > 0) {
-                    int[] resolvedIds = resolveProjectIdsForDevice(cachedDeviceId, projectId, appId);
+                int deviceId = cache.getDeviceId();
+                if (deviceId > 0) {
+                    int[] resolvedIds = resolveProjectIdsForDevice(deviceId, projectId, appId);
                     projectId = resolvedIds[0];
                     appId = resolvedIds[1];
                 }
 
-                String dataStr = fetchCredentialData(serverUrl, projectId, appId);
-                CredentialRecord record = parseCredentialRecord(dataStr);
+                long sessionRevision = cache.getSessionRevision();
+                CredentialRecord record = fetchDoorLockCredentialRecord(serverUrl,
+                    String.valueOf(deviceId), projectId, appId);
 
-                String credential = normalizeCredentialHex(record.credential);
+                if (!cache.isSessionRevision(sessionRevision)) {
+                    mainHandler.post(() -> callback.onError("Signed-in account changed"));
+                    return;
+                }
+
                 int newCredentialId = record.credentialId != 0 ? record.credentialId : credentialId;
-                int deviceId = cache.getDeviceId();
-                if (!record.deviceId.isEmpty()) {
-                    try { deviceId = Integer.parseInt(record.deviceId); }
-                    catch (NumberFormatException ignored) {}
-                }
                 String bleMac = !record.bleMac.isEmpty() ? record.bleMac : cache.getBleMac();
-
-                if (credential != null) {
-                    int[] resolvedIds = resolveProjectIdsForDevice(deviceId, projectId, appId);
-                    cache.saveDoorLock(deviceId, bleMac, credential,
-                        newCredentialId, resolvedIds[0], resolvedIds[1]);
+                if (newCredentialId != cache.getCredentialId()
+                        || (!bleMac.isEmpty() && !bleMac.equals(cache.getBleMac()))) {
+                    cache.saveDoorLock(deviceId, bleMac, cache.getCredentialHex(),
+                        newCredentialId, projectId, appId);
                 }
 
-                DoorLockInfo info = DoorLockInfo.fromJson(dataStr);
-                mainHandler.post(() -> callback.onSuccess(info));
+                mainHandler.post(() -> callback.onSuccess(null));
 
             } catch (Exception e) {
-                Log.e(TAG, "Credential sync error", e);
+                Log.e(TAG, "Credential metadata sync error", e);
                 String message = e.getMessage();
                 if (message != null && message.contains("api_sign_error")) {
                     mainHandler.post(() -> callback.onError(SIGNIN_REQUIRED_MESSAGE));
@@ -309,15 +324,23 @@ public class CredentialApi {
         });
     }
 
-    private String fetchCredentialData(String serverUrl, int projectId, int appId) throws Exception {
-        HttpUrl httpUrl = HttpUrl.parse(serverUrl + "/webapi/v1/staff/door_lock/credentials");
-        if (httpUrl == null) throw new IOException("Invalid server URL");
-
-        HttpUrl.Builder urlBuilder = httpUrl.newBuilder()
-            .addQueryParameter("device_id", "" + cache.getDeviceId())
-            .addQueryParameter("user_id", cache.getUserId())
-            .addQueryParameter("identitycode", cache.getIdentityCode());
-        return executeBusinessGetData(urlBuilder, projectId, appId);
+    /**
+     * Proactive silent refresh with no door-lock session held open. The callback's
+     * {@code info} parameter is always null; readers should use the cache instead.
+     */
+    public void refreshCredentialAsync(SyncCallback callback) {
+        executor.execute(() -> {
+            try {
+                refreshCredentialSync(0, null);
+                Log.d(TAG, "Proactive credential refresh completed");
+                mainHandler.post(() -> callback.onSuccess(null));
+            } catch (Exception e) {
+                Log.w(TAG, "Proactive credential refresh failed: " + e.getMessage());
+                String message = e.getMessage();
+                mainHandler.post(() -> callback.onError(
+                    message != null && !message.isEmpty() ? message : "Credential refresh failed"));
+            }
+        });
     }
 
     /**
@@ -487,14 +510,6 @@ public class CredentialApi {
                 Log.w(TAG, "Silent re-login failed: " + e.getMessage());
                 return false;
             }
-        }
-    }
-
-    public void refreshIfNeeded(SyncCallback callback) {
-        if (cache.needsRefresh() || !cache.hasDoorLock()) {
-            syncDoorLockInfo(callback);
-        } else {
-            mainHandler.post(() -> callback.onError("Refresh not needed"));
         }
     }
 
