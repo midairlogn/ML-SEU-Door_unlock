@@ -971,6 +971,13 @@ see §9.2.
 
 The original NFC tag embeds an **AAR** (Android Application Record) for `com.whxinna.userplatform`. This re-implementation sets its `applicationId` to `com.whxinna.userplatform` so the AAR routes directly to it. When the app is not running, Android launches it and delivers the NFC tag intent to `MainActivity`.
 
+> Wake-up means **app** wake-up, not screen wake-up. Android powers down the NFC reader
+> field while the screen is off, so tags are never read in that state and no app can
+> change this with public APIs. On Android 10+ the reader is additionally gated on the
+> lock state — the device must be unlocked (stock AOSP behavior; some OEMs differ).
+> The practical requirement is therefore: **screen on and unlocked**, app anywhere
+> (foreground, background, or not running).
+
 ---
 
 ## 10. Security Observations

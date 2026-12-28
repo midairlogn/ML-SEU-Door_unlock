@@ -4,7 +4,7 @@
 
 Android app (Java + XML) for SEU door lock control. Replaces the original 住理生活 (Zhuli Life) hybrid WebView app with a native implementation supporting phone+password login, NFC door unlock, and BLE door unlock.
 
-- **applicationId**: `com.whxinna.userplatform` (MUST match original for NFC AAR routing from screen-off)
+- **applicationId**: `com.whxinna.userplatform` (MUST match original so door-tag AAR dispatch routes to this app when it is not in the foreground)
 - **Java package**: `com.midairlogn.seodorunlock` (source lives here; applicationId differs for NFC AAR compatibility)
 - **Min SDK**: 24 (Android 7.0) / **Target SDK**: 36 (edge-to-edge enforced; activity roots use `android:fitsSystemWindows="true"`)
 - **Build**: Gradle, AndroidX, Java 11+, AGP 9.5.3
@@ -49,7 +49,7 @@ Single-module Gradle project. All source under `app/src/main/java/com/midairlogn
 
 ## Critical Constraints
 
-1. **`applicationId` MUST be `com.whxinna.userplatform`** — field NFC tags contain an AAR for this package. Changing it breaks NFC wake-up from screen-off.
+1. **`applicationId` MUST be `com.whxinna.userplatform`** — field NFC tags contain an AAR for this package; changing it breaks tag-driven wake-up of the app when it is not in the foreground. Android only reads tags while the screen is on (and the device is unlocked on Android 10+) — no app can read tags with the screen off (see `docs/PROTOCOL_REFERENCE.md` §9.4).
 2. **`NfcA.transceive()` sends the entire 40-byte frame in one shot** — do NOT use page writes (`0xA2`).
 3. **RC4 and CRC8 use exact constants from `docs/PROTOCOL_REFERENCE.md` §5** — any deviation breaks lock communication.
 4. **BLE GATT UUIDs are fixed**: Service `0xFF12`, Write `0xFF01`, Read/Notify `0xFF02`.
