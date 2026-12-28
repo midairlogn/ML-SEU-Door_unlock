@@ -16,7 +16,14 @@ public class LoginResponse {
     }
 
     public static LoginResponse fromJson(String json) throws JSONException {
-        JSONObject root = new JSONObject(json);
+        JSONObject root;
+        try {
+            root = new JSONObject(json);
+        } catch (JSONException dirty) {
+            // Dirty bytes in string values occasionally break strict parsing
+            // mid-document; salvage the strongly-formatted fields from the raw text.
+            return fromSalvaged(json);
+        }
 
         // Reference app expects flat keys: id, identity_code, server_addr, session_secret
         // Also handles nested user_info/server_info if present
@@ -44,6 +51,27 @@ public class LoginResponse {
         String platformToken = findString(root, "platform_token", "platformToken");
 
         return new LoginResponse(userInfo, platformToken, serverInfo);
+    }
+
+    /**
+     * Salvage path for payloads the strict parser rejected. All fields must still pass
+     * the caller's own checks; an account login without a usable id/server_addr is
+     * rejected by AuthApi before anything is persisted.
+     */
+    private static LoginResponse fromSalvaged(String raw) {
+        String id = com.midairlogn.seudoorunlock.api.JsonSalvage.findString(raw, "id", "user_id", "userId", "uid");
+        String phone = com.midairlogn.seudoorunlock.api.JsonSalvage.findString(raw, "phone", "mobile", "phone_number");
+        String identityCode = com.midairlogn.seudoorunlock.api.JsonSalvage.findString(raw, "identity_code", "identitycode", "identityCode");
+        String platformToken = com.midairlogn.seudoorunlock.api.JsonSalvage.findString(raw, "platform_token", "platformToken");
+        String serverAddr = com.midairlogn.seudoorunlock.api.JsonSalvage.findString(raw, "server_addr", "serverAddr");
+        String sessionSecret = com.midairlogn.seudoorunlock.api.JsonSalvage.findString(raw, "session_secret", "sessionSecret");
+        int projectId = com.midairlogn.seudoorunlock.api.JsonSalvage.findPositiveInt(raw, "server_appid", "project_id", "projectId");
+        int appId = com.midairlogn.seudoorunlock.api.JsonSalvage.findPositiveInt(raw, "server_id", "app_id", "appId");
+
+        return new LoginResponse(
+            new UserInfo(id, phone, identityCode, 0, "0"),
+            platformToken,
+            new ServerInfo(serverAddr, sessionSecret, "", projectId, appId));
     }
 
     private static String findString(JSONObject obj, String... keys) {

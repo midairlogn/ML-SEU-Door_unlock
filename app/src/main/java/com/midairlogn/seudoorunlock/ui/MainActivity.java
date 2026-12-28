@@ -228,6 +228,8 @@ public class MainActivity extends AppCompatActivity {
     private void handleNfcError(String message) {
         if (NfcUnlockManager.MSG_DOOR_NO_RESPONSE.equals(message)) {
             message = getString(R.string.nfc_no_response_retap);
+        } else if (NfcUnlockManager.MSG_TAG_NOT_A_DOOR_LOCK.equals(message)) {
+            message = getString(R.string.not_a_door_tag);
         }
         showErrorState(message);
         setBusy(false);

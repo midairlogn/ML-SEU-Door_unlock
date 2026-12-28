@@ -26,6 +26,7 @@
     <string name="ble_error">蓝牙连接失败</string>
     <string name="network_error">网络错误，请重试</string>
     <string name="nfc_no_response_retap">门锁未响应，请将手机移开后重新贴靠门锁</string>
+    <string name="not_a_door_tag">这不是门锁标签</string>
     <string name="credential_refreshed_auto">凭证已自动更新</string>
     <string name="session_expired_relogin_required">需要重新登录</string>
     <string name="session_expired_relogin_detail">会话已过期，且无法静默刷新。请重新登录。</string>
@@ -41,6 +42,8 @@
     <string name="btn_alipay_login">支付宝登录</string>
     <string name="alipay_loading">正在连接支付宝…</string>
     <string name="alipay_not_installed">未安装支付宝</string>
+    <string name="alipay_openid_unmatched_title">账号未关联</string>
+    <string name="alipay_openid_unmatched_message">门禁服务器未能匹配该支付宝账号（%1$s）。请改用手机号和密码登录；若该账号之前可以登录，请联系学校服务方核查账号关联。</string>
     <string name="btn_phone_password_login">手机号密码登录</string>
     <string name="phone_login_title">手机号登录</string>
     <string name="phone_login_subtitle">使用手机号和6位密码登录</string>

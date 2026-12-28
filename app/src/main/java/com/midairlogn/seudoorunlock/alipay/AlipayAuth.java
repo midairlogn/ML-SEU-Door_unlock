@@ -108,7 +108,8 @@ public class AlipayAuth {
 
                 @Override
                 public void payEnd(boolean isOk, String result) {
-                    Log.d(TAG, "cb.payEnd isOk=" + isOk + " result=" + result);
+                    // The result payload carries authorization material; log only the flag.
+                    Log.d(TAG, "cb.payEnd isOk=" + isOk);
                 }
 
                 @Override
@@ -155,7 +156,9 @@ public class AlipayAuth {
                 } else {
                     raw = alixPay.Pay(authInfo);
                 }
-                Log.d(TAG, "pay returned: " + raw);
+                // Only the status code goes to the log; the payload carries the auth code.
+                String loggedStatus = raw == null ? "null" : extractBraceValue(raw, "resultStatus");
+                Log.d(TAG, "pay returned resultStatus=" + loggedStatus);
                 return parseAuthCode(raw);
             } catch (AlipayAuthException e) {
                 throw e;

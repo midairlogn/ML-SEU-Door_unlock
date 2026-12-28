@@ -46,6 +46,12 @@ public class NfcUnlockManager {
      */
     public static final String MSG_DOOR_NO_RESPONSE = "zl_msg_door_no_response";
 
+    /**
+     * Delivered when the tag was read but carries no door-lock identity. The UI
+     * replaces this sentinel with a localized explanation.
+     */
+    public static final String MSG_TAG_NOT_A_DOOR_LOCK = "zl_msg_tag_not_a_door_lock";
+
     private static final int USER_DATA_START_PAGE = 4;
     private static final int DEFAULT_USER_BYTES = 144;
     private static final int PAGE_SIZE = 4;
@@ -299,7 +305,7 @@ public class NfcUnlockManager {
             abortIfSuperseded(opId);
 
             if (deviceId == 0) {
-                deliverError(opId, opFinished, "NFC tag missing device_id");
+                deliverError(opId, opFinished, MSG_TAG_NOT_A_DOOR_LOCK);
                 return new AttemptResult(true, 0);
             }
 

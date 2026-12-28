@@ -61,10 +61,6 @@ public class ApiClient {
         return AUTH_BASE;
     }
 
-    public String getBusinessUrl(String serverUrl) {
-        return serverUrl;
-    }
-
     public String generateNonce() {
         return generateNonce(32);
     }

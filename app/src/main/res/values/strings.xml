@@ -26,6 +26,7 @@
     <string name="ble_error">Bluetooth connection failed</string>
     <string name="network_error">Network error. Please try again.</string>
     <string name="nfc_no_response_retap">Door did not respond. Lift the phone and tap the lock again.</string>
+    <string name="not_a_door_tag">Not a door lock tag</string>
     <string name="credential_refreshed_auto">Credential updated automatically</string>
     <string name="session_expired_relogin_required">Sign in again required</string>
     <string name="session_expired_relogin_detail">Your session expired and cannot be refreshed silently. Please sign in again.</string>
@@ -41,6 +42,8 @@
     <string name="btn_alipay_login">Sign in with Alipay</string>
     <string name="alipay_loading">Connecting to Alipay…</string>
     <string name="alipay_not_installed">Alipay is not installed</string>
+    <string name="alipay_openid_unmatched_title">Account not linked</string>
+    <string name="alipay_openid_unmatched_message">The door access server could not match this Alipay account (%1$s). Sign in with your phone number and password instead; if this account worked before, contact the campus service desk to check the account link.</string>
     <string name="btn_phone_password_login">Phone &amp; Password</string>
     <string name="phone_login_title">Phone Login</string>
     <string name="phone_login_subtitle">Login with phone number and 6-digit password</string>

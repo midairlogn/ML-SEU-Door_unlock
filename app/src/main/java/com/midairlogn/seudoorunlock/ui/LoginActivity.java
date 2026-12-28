@@ -130,7 +130,24 @@ public class LoginActivity extends AppCompatActivity {
 
     private void onAlipayFailed(Context appContext, String message) {
         setLoading(false);
+        if (message != null && message.contains("error_invalid_openid")) {
+            // The door server could not match the authorized account to a user. This is
+            // an account-linking state on the server side and is never resolved here
+            // automatically; phone login works regardless.
+            showOpenidUnmatchedDialog(message);
+            return;
+        }
         Toast.makeText(appContext, message, Toast.LENGTH_LONG).show();
+    }
+
+    private void showOpenidUnmatchedDialog(String message) {
+        if (isFinishing() || isDestroyed()) return;
+        new androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle(R.string.alipay_openid_unmatched_title)
+            .setMessage(getString(R.string.alipay_openid_unmatched_message, message))
+            .setPositiveButton(R.string.btn_phone_password_login, (dialog, which) -> showPhoneLoginSheet())
+            .setNegativeButton(R.string.btn_cancel, null)
+            .show();
     }
 
     private void showPhoneLoginSheet() {

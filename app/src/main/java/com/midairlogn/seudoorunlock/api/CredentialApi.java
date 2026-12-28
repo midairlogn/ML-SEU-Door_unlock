@@ -81,8 +81,20 @@ public class CredentialApi {
                     .addQueryParameter("identitycode", cache.getIdentityCode());
 
                 String dataStr = executeBusinessGetData(urlBuilder, projectId, appId);
-                JSONObject detailJson = new JSONObject(dataStr);
-                DoorLockInfo info = DoorLockInfo.fromJson(dataStr);
+
+                // Strict parsing first; when the payload turns out to be dirty,
+                // salvage the strongly-formatted fields from the raw text instead of
+                // failing the whole sync.
+                JSONObject detailJson = null;
+                DoorLockInfo info;
+                try {
+                    detailJson = new JSONObject(dataStr);
+                    info = DoorLockInfo.fromJson(dataStr);
+                } catch (JSONException dirty) {
+                    Log.w(TAG, "Dirty server payload, salvaging fields from raw text", dirty);
+                    info = salvageDoorLockInfo(dataStr);
+                }
+                final DoorLockInfo parsedInfo = info;
 
                 String deviceId = info.doorLock != null ? "" + info.doorLock.deviceId : "";
                 String credential = info.doorLock != null ? info.doorLock.credential : "";
@@ -101,7 +113,9 @@ public class CredentialApi {
                 }
 
                 if (deviceId.isEmpty()) {
-                    String roomId = findString(detailJson, "room_id", "roomId");
+                    String roomId = detailJson != null
+                        ? findString(detailJson, "room_id", "roomId")
+                        : JsonSalvage.findString(dataStr, "room_id", "roomId");
                     if (!roomId.isEmpty()) {
                         Log.d(TAG, "Device ID missing, fetching door lock list by room_id");
                         CredentialRecord roomLock = fetchDoorLockListRecord(serverUrl, roomId, projectId, appId);
@@ -183,7 +197,7 @@ public class CredentialApi {
                     cache.updateTimestamp();
                 }
 
-                mainHandler.post(() -> callback.onSuccess(info));
+                mainHandler.post(() -> callback.onSuccess(parsedInfo));
 
             } catch (IOException e) {
                 Log.e(TAG, "Sync network error", e);
@@ -196,6 +210,36 @@ public class CredentialApi {
                 mainHandler.post(() -> callback.onError("Error: " + e.getMessage()));
             }
         });
+    }
+
+    /** Builds lock info from a payload the strict parser rejected. */
+    private static DoorLockInfo salvageDoorLockInfo(String raw) {
+        String deviceId = JsonSalvage.findString(raw, "device_id", "deviceId");
+        String credential = JsonSalvage.findString(raw, "credential", "chain_key", "chainKey");
+        String credentialId = JsonSalvage.findString(raw, "credential_id", "credentialId");
+        String bleMac = JsonSalvage.findString(raw, "ble_mac", "bleMac");
+
+        DoorLockInfo.DoorLock lock = null;
+        if (!deviceId.isEmpty()) {
+            int deviceIdInt = 0;
+            try { deviceIdInt = Integer.parseInt(deviceId); } catch (NumberFormatException ignored) {}
+            int credId = 0;
+            try { credId = Integer.parseInt(credentialId); } catch (NumberFormatException ignored) {}
+            if (deviceIdInt > 0) {
+                lock = new DoorLockInfo.DoorLock(deviceIdInt, "", bleMac, 100.0, credential, credId);
+            }
+        }
+
+        DoorLockInfo.Accommodation accommodation = null;
+        String building = JsonSalvage.findString(raw, "building_name", "buildingName");
+        if (!building.isEmpty()) {
+            accommodation = new DoorLockInfo.Accommodation(
+                building,
+                JsonSalvage.findString(raw, "floor_name", "floorName"),
+                JsonSalvage.findString(raw, "room_name", "roomName"));
+        }
+
+        return new DoorLockInfo(accommodation, lock);
     }
 
     private CredentialRecord fetchStaffCredentialRecord(String serverUrl, int projectId, int appId)
@@ -683,19 +727,6 @@ public class CredentialApi {
             cache.getServerUrl(), nextProjectId, nextAppId);
     }
 
-    public void startNfcActivation(int deviceId, String credentialId, int projectId, int appId,
-                                     ActivationCallback callback) {
-        executor.execute(() -> {
-            try {
-                NfcActivationStep step = startNfcActivationSync(deviceId, credentialId, projectId, appId);
-                mainHandler.post(() -> callback.onSuccess(step));
-            } catch (Exception e) {
-                Log.e(TAG, "startNfcActivation error", e);
-                mainHandler.post(() -> callback.onError("Error: " + e.getMessage()));
-            }
-        });
-    }
-
     public void startBleActivation(int deviceId, String credentialId, int projectId, int appId,
                                     ActivationCallback callback) {
         executor.execute(() -> {
@@ -739,21 +770,6 @@ public class CredentialApi {
         String dataStr = executeBusinessGetData(urlBuilder, projectId, appId);
 
         return parseActivationStep(dataStr, credentialId);
-    }
-
-    public void submitActivationResponses(NfcActivationStep step, List<String> responses,
-                                            String transport, int projectId, int appId,
-                                            ActivationCallback callback) {
-        executor.execute(() -> {
-            try {
-                NfcActivationStep nextStep = submitActivationResponsesSync(step, responses, transport,
-                    projectId, appId);
-                mainHandler.post(() -> callback.onSuccess(nextStep));
-            } catch (Exception e) {
-                Log.e(TAG, "submitActivationResponses error", e);
-                mainHandler.post(() -> callback.onError("Error: " + e.getMessage()));
-            }
-        });
     }
 
     public NfcActivationStep submitActivationResponsesSync(NfcActivationStep step, List<String> responses,
@@ -936,24 +952,5 @@ public class CredentialApi {
             sb.append(list.get(i));
         }
         return sb.toString();
-    }
-
-    private static int extractCredentialIdFromRows(JSONObject data) {
-        try {
-            JSONArray rows = data.optJSONArray("rows");
-            if (rows != null) {
-                for (int i = 0; i < rows.length(); i++) {
-                    JSONObject row = rows.optJSONObject(i);
-                    if (row != null && row.has("id")) {
-                        Object idVal = row.opt("id");
-                        if (idVal != null && !JSONObject.NULL.equals(idVal)) {
-                            try { return Integer.parseInt(String.valueOf(idVal)); }
-                            catch (NumberFormatException ignored) {}
-                        }
-                    }
-                }
-            }
-        } catch (Exception ignored) {}
-        return 0;
     }
 }
