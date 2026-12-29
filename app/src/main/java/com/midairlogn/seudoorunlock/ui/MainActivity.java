@@ -248,6 +248,7 @@ public class MainActivity extends AppCompatActivity {
             }
         } else {
             // Activation completed
+            cancelStatusRestore();
             updateStatusDisplay();
             showToast(R.string.activation_success, Toast.LENGTH_SHORT);
         }
@@ -316,6 +317,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void handleBleActivation(String message) {
+        cancelStatusRestore();
         updateStatusDisplay();
         btnBleUnlock.setEnabled(true);
         showToast(R.string.activation_success, Toast.LENGTH_SHORT);
@@ -546,55 +548,76 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    private void updateMethodControls() {
+        boolean isNfc = METHOD_NFC.equals(selectedMethod);
+        if (!isNfc && !hasAllPermissions()) {
+            btnEnableNfc.setVisibility(View.GONE);
+            btnBleUnlock.setVisibility(View.GONE);
+            btnGrantPermissions.setVisibility(View.VISIBLE);
+            return;
+        }
+
+        btnGrantPermissions.setVisibility(View.GONE);
+        if (isNfc) {
+            btnBleUnlock.setVisibility(View.GONE);
+            boolean showEnable = getNfcManager().isNfcSupported() && !getNfcManager().isNfcEnabled();
+            btnEnableNfc.setVisibility(showEnable ? View.VISIBLE : View.GONE);
+        } else {
+            btnEnableNfc.setVisibility(View.GONE);
+            btnBleUnlock.setVisibility(View.VISIBLE);
+            if (!getBleManager().isProcessing()) {
+                btnBleUnlock.setEnabled(true);
+            }
+        }
+    }
+
     private void updateStatusDisplay() {
+        // Keep an active unlock result (success/error) visible when switching tabs or
+        // receiving adapter updates; only refresh the tab-specific action buttons.
+        if (currentTransientStatus != TRANSIENT_NONE && restoreRunnable != null) {
+            updateMethodControls();
+            return;
+        }
+
         int primaryColor = ContextCompat.getColor(this, R.color.primary);
         animateOrbColor(ContextCompat.getColor(this, R.color.primary_container));
+
+        updateMethodControls();
 
         boolean isNfc = METHOD_NFC.equals(selectedMethod);
         if (!isNfc && !hasAllPermissions()) {
             setStatusIcon(R.drawable.ic_warning, primaryColor);
             tvStatusTitle.setText(R.string.permission_required);
             tvStatusDetail.setText(R.string.permission_denied_detail);
-            btnEnableNfc.setVisibility(View.GONE);
-            btnBleUnlock.setVisibility(View.GONE);
-            btnGrantPermissions.setVisibility(View.VISIBLE);
             statusIconContainer.setAlpha(0.7f);
             stopBreathingAnimation();
             statusPulseView.setMode(StatusPulseView.Mode.IDLE);
             return;
         }
 
-        btnGrantPermissions.setVisibility(View.GONE);
-
         boolean isReady = false;
 
         if (isNfc) {
             setStatusIcon(R.drawable.ic_nfc, primaryColor);
-            btnBleUnlock.setVisibility(View.GONE);
 
             if (!getNfcManager().isNfcSupported()) {
                 tvStatusTitle.setText(R.string.nfc_not_supported);
                 tvStatusDetail.setText("");
-                btnEnableNfc.setVisibility(View.GONE);
                 statusIconContainer.setAlpha(0.5f);
             } else {
                 if (!getNfcManager().isNfcEnabled()) {
                     tvStatusTitle.setText(R.string.nfc_disabled);
                     tvStatusDetail.setText(R.string.enable_nfc_prompt);
-                    btnEnableNfc.setVisibility(View.VISIBLE);
                     statusIconContainer.setAlpha(0.7f);
                 } else {
                     tvStatusTitle.setText(R.string.nfc_ready);
                     tvStatusDetail.setText(R.string.main_nfc_hint);
-                    btnEnableNfc.setVisibility(View.GONE);
                     statusIconContainer.setAlpha(1.0f);
                     isReady = true;
                 }
             }
         } else {
             setStatusIcon(R.drawable.ic_bluetooth, primaryColor);
-            btnBleUnlock.setVisibility(View.VISIBLE);
-            btnEnableNfc.setVisibility(View.GONE);
 
             if (!getBleManager().isBleSupported()) {
                 tvStatusTitle.setText(R.string.ble_not_supported);
@@ -768,6 +791,15 @@ public class MainActivity extends AppCompatActivity {
             bg.setColor(currentOrbColor);
         });
         orbColorAnimator.start();
+    }
+
+    private void resetStatusHeroForAttempt(boolean isNfc) {
+        int primaryColor = ContextCompat.getColor(this, R.color.primary);
+        animateOrbColor(ContextCompat.getColor(this, R.color.primary_container));
+        setStatusIcon(isNfc ? R.drawable.ic_nfc : R.drawable.ic_bluetooth, primaryColor);
+        statusIconContainer.setAlpha(1.0f);
+        updateDetailInfo();
+        startConnectingAnimation();
     }
 
     private void startConnectingAnimation() {
@@ -1053,7 +1085,7 @@ public class MainActivity extends AppCompatActivity {
         // Starting an attempt owns the status card, like the NFC path: a pending
         // return-to-ready must not flip it back to ready mid-connect.
         cancelStatusRestore();
-        startConnectingAnimation();
+        resetStatusHeroForAttempt(false);
 
         if (getBleManager().isProcessing()) return;
 
@@ -1186,7 +1218,7 @@ public class MainActivity extends AppCompatActivity {
         // After the tab switch: its listener refreshes the status text. The credential
         // info stays visible; only the title reports the attempt.
         tvStatusTitle.setText(R.string.unlocking);
-        startConnectingAnimation();
+        resetStatusHeroForAttempt(true);
         setBusy(true);
     }
 
