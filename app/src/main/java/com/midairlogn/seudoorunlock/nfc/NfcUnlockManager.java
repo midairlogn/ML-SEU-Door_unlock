@@ -12,6 +12,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Parcelable;
+import android.os.SystemClock;
 import android.util.Log;
 
 import androidx.core.content.IntentCompat;
@@ -96,6 +97,8 @@ public class NfcUnlockManager {
     private volatile boolean readerModeEnabled = false;
     private final AtomicBoolean isProcessing = new AtomicBoolean(false);
     private final AtomicBoolean activeUnlockStarted = new AtomicBoolean(false);
+    private volatile long lastSuccessUptimeMs = 0L;
+    private volatile int lastSuccessDeviceId = 0;
 
     /** Weakly held activity used for reader-mode toggles during recovery. */
     private volatile WeakReference<Activity> readerHostRef;
@@ -138,8 +141,12 @@ public class NfcUnlockManager {
         }
     }
 
-    private void deliverSuccess(int opId, AtomicBoolean opFinished, DoorResponse response,
-                                boolean credentialRefreshed) {
+    private void deliverSuccess(int opId, int deviceId, AtomicBoolean opFinished,
+                                DoorResponse response, boolean credentialRefreshed) {
+        if (response != null && opId == lastOpId.get()) {
+            lastSuccessDeviceId = deviceId;
+            lastSuccessUptimeMs = SystemClock.uptimeMillis();
+        }
         releaseProcessingIfOwner(opId, opFinished);
         mainHandler.post(() -> {
             NfcCallback callback = pendingCallback;
@@ -322,6 +329,10 @@ public class NfcUnlockManager {
         if (waiter != null && waiter.offer(tag)) {
             return;
         }
+        if (NfcOpenPolicy.isInPostSuccessCooldown(lastSuccessUptimeMs, SystemClock.uptimeMillis())) {
+            Log.d(TAG, "Ignoring reader-mode tag during post-success cooldown");
+            return;
+        }
         handleTagDiscovered(tag, 0, NfcTagSource.READER_MODE);
     }
 
@@ -338,6 +349,12 @@ public class NfcUnlockManager {
                 // the device id from the intent keeps the unlock command as the first
                 // thing sent to the tag on this channel.
                 int preParsedDeviceId = extractDeviceIdFromIntent(intent);
+                if (NfcOpenPolicy.shouldIgnoreDuplicateIntent(
+                        preParsedDeviceId, lastSuccessDeviceId,
+                        lastSuccessUptimeMs, SystemClock.uptimeMillis())) {
+                    Log.d(TAG, "Ignoring duplicate intent for recently unlocked door");
+                    return false;
+                }
                 return handleTagDiscovered(tag, preParsedDeviceId, NfcTagSource.INTENT);
             }
         }
@@ -537,7 +554,7 @@ public class NfcUnlockManager {
 
             if (resp.isSuccess()) {
                 persistRotatedKey(sessionRevision, deviceId, resp.updatedCredentialHex);
-                deliverSuccess(opId, opFinished, resp, refreshedCredential);
+                deliverSuccess(opId, deviceId, opFinished, resp, refreshedCredential);
                 return;
             }
 
@@ -660,6 +677,8 @@ public class NfcUnlockManager {
         readerHostActive = false;
         activeUnlockStarted.set(false);
         isProcessing.set(false);
+        lastSuccessUptimeMs = 0L;
+        lastSuccessDeviceId = 0;
     }
 
     private int readDeviceIdFromTag(NfcA nfcA) throws Exception {
@@ -966,7 +985,7 @@ public class NfcUnlockManager {
                             projectId, appId);
                         cache.updateTimestamp();
                     }
-                    deliverSuccess(opId, opFinished, null, false);
+                    deliverSuccess(opId, deviceId, opFinished, null, false);
                     return;
                 }
 

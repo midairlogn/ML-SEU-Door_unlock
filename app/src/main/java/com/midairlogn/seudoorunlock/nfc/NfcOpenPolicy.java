@@ -39,6 +39,13 @@ public final class NfcOpenPolicy {
     public static final int RECOVERY_TOGGLE_GAP_MS = 180;
     public static final int RECOVERY_DISCOVERY_TIMEOUT_MS = 1000;
 
+    /**
+     * Suppresses duplicate tag discoveries right after a successful unlock so a phone
+     * still resting against the lock does not trigger a second attempt that fails as
+     * the lock actuates or as the user pulls the phone away.
+     */
+    public static final long POST_SUCCESS_COOLDOWN_MS = 3_000L;
+
     private NfcOpenPolicy() {}
 
     public static int commandTimeoutMs(NfcTagSource source, int round) {
@@ -53,5 +60,19 @@ public final class NfcOpenPolicy {
             return INTENT_ATTEMPTS;
         }
         return COMMAND_ATTEMPTS;
+    }
+
+    public static boolean isInPostSuccessCooldown(long lastSuccessUptimeMs, long nowUptimeMs) {
+        if (lastSuccessUptimeMs <= 0L || nowUptimeMs < lastSuccessUptimeMs) {
+            return false;
+        }
+        return nowUptimeMs - lastSuccessUptimeMs < POST_SUCCESS_COOLDOWN_MS;
+    }
+
+    public static boolean shouldIgnoreDuplicateIntent(int deviceId, int lastSuccessDeviceId,
+                                                      long lastSuccessUptimeMs, long nowUptimeMs) {
+        return deviceId != 0
+            && deviceId == lastSuccessDeviceId
+            && isInPostSuccessCooldown(lastSuccessUptimeMs, nowUptimeMs);
     }
 }

@@ -260,7 +260,6 @@ public class MainActivity extends AppCompatActivity {
             }
         } else {
             // Activation completed
-            isBusy = false;
             cancelStatusRestore();
             updateStatusDisplay();
             showToast(R.string.activation_success, Toast.LENGTH_SHORT);
@@ -1267,7 +1266,9 @@ public class MainActivity extends AppCompatActivity {
         // failure cannot replace the NFC outcome (the error state cancels auto-close).
         getBleManager().cancel();
         btnBleUnlock.setEnabled(true);
-        // A pending return-to-ready from a previous result must not overwrite this attempt.
+        // Cancel any pending auto-close or return-to-ready from a previous result so
+        // the active unlock attempt owns the screen state consistently.
+        cancelAutoClose(false);
         cancelStatusRestore();
         // After the tab switch: its listener refreshes the status text. The credential
         // info stays visible; only the title reports the attempt.
