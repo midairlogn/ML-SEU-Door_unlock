@@ -248,6 +248,7 @@ public class MainActivity extends AppCompatActivity {
             }
         } else {
             // Activation completed
+            isBusy = false;
             cancelStatusRestore();
             updateStatusDisplay();
             showToast(R.string.activation_success, Toast.LENGTH_SHORT);
@@ -572,9 +573,10 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void updateStatusDisplay() {
-        // Keep an active unlock result (success/error) visible when switching tabs or
-        // receiving adapter updates; only refresh the tab-specific action buttons.
-        if (currentTransientStatus != TRANSIENT_NONE && restoreRunnable != null) {
+        // Keep an active unlock result (success/error) or in-flight attempt visible when
+        // switching tabs or receiving adapter updates; only refresh tab-specific buttons.
+        if ((currentTransientStatus != TRANSIENT_NONE && restoreRunnable != null)
+                || isBusy || getNfcManager().isProcessing() || getBleManager().isProcessing()) {
             updateMethodControls();
             return;
         }
