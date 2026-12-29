@@ -54,6 +54,7 @@ public class NfcUnlockManager {
     public static final String MSG_NO_CREDENTIALS = "zl_msg_no_credentials";
     public static final String MSG_CMD_BUILD_FAILED = "zl_msg_cmd_build_failed";
     public static final String MSG_TAG_DEVICE_MISMATCH = "zl_msg_tag_device_mismatch";
+    public static final String MSG_COMM_FAILED = "zl_msg_comm_failed";
 
     private static final String DOOR_URI_HOST = "uc-zhuli.whxinna.com";
     private static final int USER_DATA_START_PAGE = 4;
@@ -88,6 +89,7 @@ public class NfcUnlockManager {
     private final AtomicInteger tagWatchGeneration = new AtomicInteger(0);
     private volatile boolean readerModeEnabled = false;
     private final AtomicBoolean isProcessing = new AtomicBoolean(false);
+    private final AtomicBoolean activeUnlockStarted = new AtomicBoolean(false);
 
     /** Weakly held activity used for reader-mode toggles during recovery. */
     private volatile WeakReference<Activity> readerHostRef;
@@ -125,6 +127,7 @@ public class NfcUnlockManager {
      */
     private void releaseProcessingIfOwner(int opId, AtomicBoolean opFinished) {
         if (opFinished.compareAndSet(false, true) && opId == lastOpId.get()) {
+            activeUnlockStarted.set(false);
             isProcessing.set(false);
         }
     }
@@ -166,6 +169,11 @@ public class NfcUnlockManager {
 
     public boolean isProcessing() {
         return isProcessing.get();
+    }
+
+    /** True once the current in-flight operation has been accepted as a door tag. */
+    public boolean hasActiveUnlock() {
+        return isProcessing.get() && activeUnlockStarted.get();
     }
 
     public boolean isNfcSupported() {
@@ -343,6 +351,7 @@ public class NfcUnlockManager {
         // Wake any superseded recovery poll immediately so the new tag is not queued
         // behind the old timeout (and so a reader-mode tag isn't swallowed by it).
         cancelRecoveryWaiter();
+        activeUnlockStarted.set(false);
         isProcessing.set(true);
         final AtomicBoolean opFinished = new AtomicBoolean(false);
         final AtomicBoolean opNotified = new AtomicBoolean(false);
@@ -364,6 +373,9 @@ public class NfcUnlockManager {
      * operation's notice is skipped; the superseding one carries its own.
      */
     private void notifyUnlockStarted(int opId) {
+        if (opId == lastOpId.get()) {
+            activeUnlockStarted.set(true);
+        }
         Runnable notice = () -> {
             if (opId != lastOpId.get()) return;
             NfcCallback callback = pendingCallback;
@@ -546,7 +558,7 @@ public class NfcUnlockManager {
             return;
         }
 
-        deliverError(opId, opFinished, "NFC communication failed");
+        deliverError(opId, opFinished, MSG_COMM_FAILED);
     }
 
     /** Sends one command until a CRC-valid response arrives; null when attempts are spent. */
@@ -638,6 +650,7 @@ public class NfcUnlockManager {
         cancelRecoveryWaiter();
         readerHostRef = null;
         readerHostActive = false;
+        activeUnlockStarted.set(false);
         isProcessing.set(false);
     }
 
@@ -751,15 +764,18 @@ public class NfcUnlockManager {
     }
 
     private static String decodeRecordPayload(NdefRecord record) {
+        if (record == null) return "";
+        byte[] payload = record.getPayload();
+        if (payload == null || payload.length == 0) return "";
         if (record.getTnf() == NdefRecord.TNF_WELL_KNOWN
             && Arrays.equals(record.getType(), NdefRecord.RTD_URI)) {
-            return decodeUriPayload(record.getPayload());
+            return decodeUriPayload(payload);
         }
         if (record.getTnf() == NdefRecord.TNF_WELL_KNOWN
             && Arrays.equals(record.getType(), NdefRecord.RTD_TEXT)) {
-            return decodeTextPayload(record.getPayload());
+            return decodeTextPayload(payload);
         }
-        return new String(record.getPayload(), StandardCharsets.UTF_8);
+        return new String(payload, StandardCharsets.UTF_8);
     }
 
     private static String decodeUriPayload(byte[] payload) {

@@ -253,11 +253,17 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void handleNfcError(String message) {
-        if (NfcUnlockManager.MSG_TAG_NOT_A_DOOR_LOCK.equals(message)
-                && !METHOD_NFC.equals(selectedMethod)) {
-            showToast(R.string.not_a_door_tag, Toast.LENGTH_SHORT);
-            setBusy(false);
-            return;
+        if (!METHOD_NFC.equals(selectedMethod)) {
+            if (NfcUnlockManager.MSG_TAG_NOT_A_DOOR_LOCK.equals(message)) {
+                showToast(R.string.not_a_door_tag, Toast.LENGTH_SHORT);
+                setBusy(false);
+                return;
+            }
+            if (NfcUnlockManager.MSG_DOOR_NO_RESPONSE.equals(message)) {
+                showToast(R.string.nfc_no_response_retap, Toast.LENGTH_SHORT);
+                setBusy(false);
+                return;
+            }
         }
         boolean signInRequired = isSignInRequiredMessage(message);
         if (signInRequired) {
@@ -274,6 +280,8 @@ public class MainActivity extends AppCompatActivity {
             message = getString(R.string.nfc_command_build_failed);
         } else if (NfcUnlockManager.MSG_TAG_DEVICE_MISMATCH.equals(message)) {
             message = getString(R.string.nfc_tag_device_mismatch);
+        } else if (NfcUnlockManager.MSG_COMM_FAILED.equals(message)) {
+            message = getString(R.string.nfc_error);
         }
         showErrorState(message);
         setBusy(false);
@@ -1046,7 +1054,7 @@ public class MainActivity extends AppCompatActivity {
             getBleManager().setCallback(bleCallback);
             consumePendingUnlockResult();
             registerNfcStateReceiver();
-            if (getNfcManager().isProcessing()) {
+            if (getNfcManager().hasActiveUnlock()) {
                 // An attempt already in flight (tag intent handled before resume, or a
                 // rotation mid-unlock): make sure the NFC view and busy state show it.
                 beginNfcUnlock();
