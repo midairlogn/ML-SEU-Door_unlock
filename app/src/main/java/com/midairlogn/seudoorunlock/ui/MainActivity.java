@@ -160,8 +160,20 @@ public class MainActivity extends AppCompatActivity {
     private static final long NFC_STATE_DEBOUNCE_MS = 500;
     private boolean isResumed = false;
     private boolean isBusy = false;
+    private boolean isRefreshing = false;
     private boolean nfcUnlockStartedInUi = false;
     private boolean reloginPromptShowing = false;
+    private boolean credentialInfoShowing = false;
+    private boolean logoutDialogShowing = false;
+    private boolean permissionRationaleShowing = false;
+    private boolean permissionSettingsShowing = false;
+
+    private final ClickDebounce settingsDebounce = new ClickDebounce();
+    private final ClickDebounce infoDebounce = new ClickDebounce();
+    private final ClickDebounce enableNfcDebounce = new ClickDebounce();
+    private final ClickDebounce grantPermDebounce = new ClickDebounce();
+    private final ClickDebounce bleUnlockDebounce = new ClickDebounce();
+    private final ClickDebounce logoutDebounce = new ClickDebounce();
 
     private final NfcUnlockManager.NfcCallback nfcCallback = new NfcUnlockManager.NfcCallback() {
         @Override
@@ -422,10 +434,17 @@ public class MainActivity extends AppCompatActivity {
     @Override
     public boolean onOptionsItemSelected(MenuItem item) {
         if (item.getItemId() == R.id.action_settings) {
-            startActivity(new Intent(this, SettingsActivity.class));
+            openSettings();
             return true;
         }
         return super.onOptionsItemSelected(item);
+    }
+
+    private void openSettings() {
+        if (!settingsDebounce.allow()) return;
+        Intent intent = new Intent(this, SettingsActivity.class);
+        intent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        startActivity(intent);
     }
 
     private void initViews() {
@@ -453,13 +472,18 @@ public class MainActivity extends AppCompatActivity {
 
     private void setupListeners() {
         btnRefresh.setOnClickListener(v -> {
+            if (isRefreshing) return;
+            isRefreshing = true;
             refreshCredentials();
             startRefreshAnimation();
         });
 
-        btnSettings.setOnClickListener(v -> startActivity(new Intent(this, SettingsActivity.class)));
+        btnSettings.setOnClickListener(v -> openSettings());
 
-        btnInfo.setOnClickListener(v -> showCredentialInfoDialog());
+        btnInfo.setOnClickListener(v -> {
+            if (!infoDebounce.allow()) return;
+            showCredentialInfoDialog();
+        });
 
         toggleGroup.addOnButtonCheckedListener((group, checkedId, isChecked) -> {
             if (isChecked) {
@@ -478,26 +502,38 @@ public class MainActivity extends AppCompatActivity {
             }
         });
 
-        btnBleUnlock.setOnClickListener(v -> attemptBleUnlock());
+        btnBleUnlock.setOnClickListener(v -> {
+            if (!bleUnlockDebounce.allow()) return;
+            attemptBleUnlock();
+        });
 
         btnEnableNfc.setOnClickListener(v -> {
+            if (!enableNfcDebounce.allow()) return;
             Intent intent = new Intent(android.provider.Settings.ACTION_NFC_SETTINGS);
             startActivity(intent);
         });
 
-        btnGrantPermissions.setOnClickListener(v -> requestPermissions());
+        btnGrantPermissions.setOnClickListener(v -> {
+            if (!grantPermDebounce.allow()) return;
+            requestPermissions();
+        });
 
-        btnLogout.setOnClickListener(v -> new AlertDialog.Builder(this)
-            .setMessage(R.string.logout_confirm)
-            .setPositiveButton(R.string.yes, (d, w) -> {
-                pendingUnlockResult = null;
-                cache.clear();
-                if (nfcManager != null) nfcManager.onDestroy();
-                if (bleManager != null) bleManager.onDestroy();
-                navigateToLogin();
-            })
-            .setNegativeButton(R.string.no, null)
-            .show());
+        btnLogout.setOnClickListener(v -> {
+            if (!logoutDebounce.allow() || logoutDialogShowing || isFinishing() || isDestroyed()) return;
+            logoutDialogShowing = true;
+            new AlertDialog.Builder(this)
+                .setMessage(R.string.logout_confirm)
+                .setPositiveButton(R.string.yes, (d, w) -> {
+                    pendingUnlockResult = null;
+                    cache.clear();
+                    if (nfcManager != null) nfcManager.onDestroy();
+                    if (bleManager != null) bleManager.onDestroy();
+                    navigateToLogin();
+                })
+                .setNegativeButton(R.string.no, null)
+                .setOnDismissListener(d -> logoutDialogShowing = false)
+                .show();
+        });
     }
 
     private void updateTabSelection() {
@@ -696,6 +732,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void showCredentialInfoDialog() {
+        if (credentialInfoShowing || isFinishing() || isDestroyed()) return;
         int credentialId = cache.getCredentialId();
         String credential = cache.getCredentialHex();
 
@@ -707,10 +744,12 @@ public class MainActivity extends AppCompatActivity {
         String message = getString(R.string.credential_info_content, credentialId,
                 credential.isEmpty() ? getString(R.string.activation_pending_detail) : credential);
 
+        credentialInfoShowing = true;
         AlertDialog.Builder builder = new AlertDialog.Builder(this)
             .setTitle(R.string.credential_info_title)
             .setMessage(message)
-            .setPositiveButton(android.R.string.ok, null);
+            .setPositiveButton(android.R.string.ok, null)
+            .setOnDismissListener(d -> credentialInfoShowing = false);
         if (!credential.isEmpty()) {
             builder.setNeutralButton(R.string.btn_copy, (dialog, which) -> copyCredential(credential));
         }
@@ -1251,6 +1290,7 @@ public class MainActivity extends AppCompatActivity {
             @Override
             public void onSuccess(DoorLockInfo info) {
                 runOnUiThread(() -> {
+                    isRefreshing = false;
                     if (isFinishing() || isDestroyed()) return;
                     updateDetailInfo();
                 });
@@ -1261,6 +1301,7 @@ public class MainActivity extends AppCompatActivity {
                 Log.w(TAG, "Credential refresh failed: " + message);
                 if (message == null || !message.contains("api_sign_error")) {
                     runOnUiThread(() -> {
+                        isRefreshing = false;
                         if (isFinishing() || isDestroyed()) return;
                         showToast(message != null ? message : "Credential refresh failed", Toast.LENGTH_SHORT);
                     });
@@ -1272,17 +1313,21 @@ public class MainActivity extends AppCompatActivity {
                 String password = cache.getPassword();
                 if (phone.isEmpty() || password.isEmpty()) {
                     Log.w(TAG, "No stored credentials for fallback re-login");
-                    runOnUiThread(MainActivity.this::promptReLogin);
+                    runOnUiThread(() -> {
+                        isRefreshing = false;
+                        promptReLogin();
+                    });
                     return;
                 }
                 getAuthApi().autoReLogin(cache, new AuthApi.AuthCallback() {
                     @Override
                     public void onSuccess(com.midairlogn.seudoorunlock.model.LoginResponse response) {
                         Log.d(TAG, "Re-login succeeded, re-syncing credentials");
-        getCredentialApi().syncDoorLockInfo(new CredentialApi.SyncCallback() {
+                        getCredentialApi().syncDoorLockInfo(new CredentialApi.SyncCallback() {
                             @Override
                             public void onSuccess(DoorLockInfo info) {
                                 runOnUiThread(() -> {
+                                    isRefreshing = false;
                                     if (isFinishing() || isDestroyed()) return;
                                     updateDetailInfo();
                                 });
@@ -1290,7 +1335,10 @@ public class MainActivity extends AppCompatActivity {
                             @Override
                             public void onError(String msg) {
                                 Log.e(TAG, "Credential sync after re-login failed: " + msg);
-                                runOnUiThread(MainActivity.this::promptReLogin);
+                                runOnUiThread(() -> {
+                                    isRefreshing = false;
+                                    promptReLogin();
+                                });
                             }
                         });
                     }
@@ -1298,13 +1346,19 @@ public class MainActivity extends AppCompatActivity {
                     @Override
                     public void onCaptchaRequired() {
                         Log.w(TAG, "Captcha required during re-login fallback");
-                        runOnUiThread(MainActivity.this::promptReLogin);
+                        runOnUiThread(() -> {
+                            isRefreshing = false;
+                            promptReLogin();
+                        });
                     }
 
                     @Override
                     public void onError(String msg) {
                         Log.e(TAG, "Fallback re-login failed: " + msg);
-                        runOnUiThread(MainActivity.this::promptReLogin);
+                        runOnUiThread(() -> {
+                            isRefreshing = false;
+                            promptReLogin();
+                        });
                     }
                 });
             }
@@ -1370,16 +1424,21 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void showPermissionRationaleDialog() {
+        if (permissionRationaleShowing || isFinishing() || isDestroyed()) return;
+        permissionRationaleShowing = true;
         new AlertDialog.Builder(this)
                 .setTitle(R.string.permission_rationale_title)
                 .setMessage(R.string.permission_rationale_message)
                 .setPositiveButton(R.string.grant_permissions, (dialog, which) -> 
                         permissionLauncher.launch(getRequiredPermissions()))
                 .setNegativeButton(R.string.btn_cancel, null)
+                .setOnDismissListener(d -> permissionRationaleShowing = false)
                 .show();
     }
 
     private void showSettingsDialog() {
+        if (permissionSettingsShowing || isFinishing() || isDestroyed()) return;
+        permissionSettingsShowing = true;
         new AlertDialog.Builder(this)
                 .setTitle(R.string.permission_required)
                 .setMessage(R.string.permission_settings_message)
@@ -1389,6 +1448,7 @@ public class MainActivity extends AppCompatActivity {
                     startActivity(intent);
                 })
                 .setNegativeButton(R.string.btn_cancel, null)
+                .setOnDismissListener(d -> permissionSettingsShowing = false)
                 .show();
     }
 
