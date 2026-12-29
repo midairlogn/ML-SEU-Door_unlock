@@ -50,6 +50,11 @@ public class NfcUnlockManager {
      */
     public static final String MSG_TAG_NOT_A_DOOR_LOCK = "zl_msg_tag_not_a_door_lock";
 
+    public static final String MSG_NOT_NFC_A = "zl_msg_not_nfc_a";
+    public static final String MSG_NO_CREDENTIALS = "zl_msg_no_credentials";
+    public static final String MSG_CMD_BUILD_FAILED = "zl_msg_cmd_build_failed";
+    public static final String MSG_TAG_DEVICE_MISMATCH = "zl_msg_tag_device_mismatch";
+
     private static final String DOOR_URI_HOST = "uc-zhuli.whxinna.com";
     private static final int USER_DATA_START_PAGE = 4;
     private static final int DEFAULT_USER_BYTES = 144;
@@ -405,7 +410,7 @@ public class NfcUnlockManager {
             throws NfcSupersedException {
         NfcA nfcA = NfcA.get(tag);
         if (nfcA == null) {
-            deliverError(opId, opFinished, "Not an NFC-A tag");
+            deliverError(opId, opFinished, MSG_NOT_NFC_A);
             return new AttemptResult(true, 0);
         }
         int deviceId = 0;
@@ -441,7 +446,7 @@ public class NfcUnlockManager {
                 Log.w(TAG, "NFC tag device_id differs from cache: tag=" + deviceId
                     + " cache=" + cachedDeviceId);
                 if (cache.requiresDigitalCredentialActivation()) {
-                    deliverError(opId, opFinished, "NFC tag device_id does not match cached door lock");
+                    deliverError(opId, opFinished, MSG_TAG_DEVICE_MISMATCH);
                     return new AttemptResult(true, 0);
                 }
             }
@@ -453,7 +458,7 @@ public class NfcUnlockManager {
 
             String credentialHex = cache.getCredentialHex();
             if (credentialHex.isEmpty()) {
-                deliverError(opId, opFinished, "No credentials cached");
+                deliverError(opId, opFinished, MSG_NO_CREDENTIALS);
                 return new AttemptResult(true, deviceId);
             }
 
@@ -498,7 +503,7 @@ public class NfcUnlockManager {
 
             byte[] command = NfcCommandBuilder.buildCommand(deviceId, currentCredential, projectId);
             if (command == null) {
-                deliverError(opId, opFinished, "Failed to build NFC command");
+                deliverError(opId, opFinished, MSG_CMD_BUILD_FAILED);
                 return;
             }
 

@@ -266,6 +266,14 @@ public class MainActivity extends AppCompatActivity {
             message = getString(R.string.nfc_no_response_retap);
         } else if (NfcUnlockManager.MSG_TAG_NOT_A_DOOR_LOCK.equals(message)) {
             message = getString(R.string.not_a_door_tag);
+        } else if (NfcUnlockManager.MSG_NOT_NFC_A.equals(message)) {
+            message = getString(R.string.nfc_not_nfca_tag);
+        } else if (NfcUnlockManager.MSG_NO_CREDENTIALS.equals(message)) {
+            message = getString(R.string.err_credential_unavailable);
+        } else if (NfcUnlockManager.MSG_CMD_BUILD_FAILED.equals(message)) {
+            message = getString(R.string.nfc_command_build_failed);
+        } else if (NfcUnlockManager.MSG_TAG_DEVICE_MISMATCH.equals(message)) {
+            message = getString(R.string.nfc_tag_device_mismatch);
         }
         showErrorState(message);
         setBusy(false);
