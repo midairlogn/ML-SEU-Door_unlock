@@ -160,7 +160,7 @@ public class BleUnlockManager {
         }
 
         if (cache.requiresDigitalCredentialActivation()) {
-            activateDigitalCredential();
+            activateDigitalCredential(opId);
             return;
         }
 
@@ -550,7 +550,11 @@ public class BleUnlockManager {
                 }
 
             } catch (Exception e) {
-                Log.e(TAG, "Unlock flow error", e);
+                if (operationFinished.get()) {
+                    Log.d(TAG, "Unlock flow aborted after finish/cancel: " + e.getMessage());
+                } else {
+                    Log.e(TAG, "Unlock flow error", e);
+                }
                 fail("Unlock error: " + e.getMessage());
             }
         });
@@ -762,6 +766,7 @@ public class BleUnlockManager {
             throw new BleProtocolException("Signed-in account changed");
         }
         cache.saveDoorLock(deviceId, cache.getBleMac(), hex, cache.getCredentialId());
+        cache.updateTimestamp();
         return hex;
     }
 
@@ -1040,7 +1045,7 @@ public class BleUnlockManager {
     }
 
     @SuppressLint("MissingPermission")
-    private void activateDigitalCredential() {
+    private void activateDigitalCredential(int opId) {
         int deviceId = cache.getDeviceId();
         int projectId = getEffectiveProjectId();
         int appId = getEffectiveAppId();
@@ -1053,51 +1058,58 @@ public class BleUnlockManager {
                 new CredentialApi.ActivationCallback() {
                     @Override
                     public void onSuccess(com.midairlogn.seudoorunlock.model.NfcActivationStep step) {
+                        if (opId != currentOpId.get()) return;
                         int resolvedProjectId = getEffectiveProjectId();
                         int resolvedAppId = getEffectiveAppId();
-                        proceedWithCredentialLookup(deviceId, resolvedProjectId, resolvedAppId, activationApi);
+                        proceedWithCredentialLookup(opId, deviceId, resolvedProjectId, resolvedAppId, activationApi);
                     }
                     @Override
                     public void onError(String message) {
+                        if (opId != currentOpId.get()) return;
                         Log.w(TAG, "fetchProjectByDeviceId failed: " + message + ", using defaults");
-                        proceedWithCredentialLookup(deviceId, projectId, appId, activationApi);
+                        proceedWithCredentialLookup(opId, deviceId, projectId, appId, activationApi);
                     }
                 });
         } else {
-            proceedWithCredentialLookup(deviceId, projectId, appId, activationApi);
+            proceedWithCredentialLookup(opId, deviceId, projectId, appId, activationApi);
         }
     }
 
-    private void proceedWithCredentialLookup(int deviceId, int projectId, int appId,
-                                              CredentialApi activationApi) {
+    private void proceedWithCredentialLookup(int opId, int deviceId, int projectId, int appId,
+                                             CredentialApi activationApi) {
+        if (opId != currentOpId.get()) return;
         // Step 2: Find or create digital credential
         activationApi.findOrCreateDigitalCredential(deviceId, projectId, appId,
             new CredentialApi.ActivationCallback() {
                 @Override
                 public void onSuccess(com.midairlogn.seudoorunlock.model.NfcActivationStep step) {
+                    if (opId != currentOpId.get()) return;
                     String credentialId = step.credentialId;
                     if (credentialId == null || credentialId.isEmpty()) {
                         fail("Server did not return credential ID");
                         return;
                     }
-                    proceedWithBleActivation(deviceId, credentialId, projectId, appId, activationApi);
+                    proceedWithBleActivation(opId, deviceId, credentialId, projectId, appId, activationApi);
                 }
                 @Override
                 public void onError(String message) {
+                    if (opId != currentOpId.get()) return;
                     fail("Credential lookup failed: " + message);
                 }
             });
     }
 
     @SuppressLint("MissingPermission")
-    private void proceedWithBleActivation(int deviceId, String credentialId,
-                                           int projectId, int appId,
-                                           CredentialApi activationApi) {
+    private void proceedWithBleActivation(int opId, int deviceId, String credentialId,
+                                          int projectId, int appId,
+                                          CredentialApi activationApi) {
+        if (opId != currentOpId.get()) return;
         // Step 3: Start BLE activation
         activationApi.startBleActivation(deviceId, credentialId, projectId, appId,
             new CredentialApi.ActivationCallback() {
                 @Override
                 public void onSuccess(com.midairlogn.seudoorunlock.model.NfcActivationStep step) {
+                    if (opId != currentOpId.get()) return;
                     // Store activation state for use after connection
                     pendingActivationStep = step;
                     pendingActivationApi = activationApi;
@@ -1121,53 +1133,56 @@ public class BleUnlockManager {
                 }
                 @Override
                 public void onError(String message) {
+                    if (opId != currentOpId.get()) return;
                     fail("BLE activation start failed: " + message);
                 }
             });
     }
 
     private void runBleActivationLoop() {
-        executor.execute(() -> {
-            try {
-                NfcActivationStep currentStep = pendingActivationStep;
-                CredentialApi activationApi = pendingActivationApi;
-                int projectId = pendingActivationProjectId;
-                int appId = pendingActivationAppId;
-                int deviceId = activeDeviceId != 0 ? activeDeviceId : cache.getDeviceId();
+        try {
+            NfcActivationStep currentStep = pendingActivationStep;
+            CredentialApi activationApi = pendingActivationApi;
+            int projectId = pendingActivationProjectId;
+            int appId = pendingActivationAppId;
+            int deviceId = activeDeviceId != 0 ? activeDeviceId : cache.getDeviceId();
 
-                for (int round = 0; round < MAX_ACTIVATION_ROUNDS; round++) {
-                    if (currentStep.isComplete()) {
-                        String credentialHex = currentStep.credentialHex;
-                        if (credentialHex == null || credentialHex.isEmpty()) {
-                            throw new Exception("Activation did not return local credential");
-                        }
-                        cache.saveDoorLock(deviceId, cache.getBleMac(),
-                            credentialHex, parseCredentialId(currentStep.credentialId, cache.getCredentialId()),
-                            projectId, appId);
-                        activationSuccess("Digital key activated");
-                        return;
+            for (int round = 0; round < MAX_ACTIVATION_ROUNDS; round++) {
+                if (currentStep.isComplete()) {
+                    String credentialHex = currentStep.credentialHex;
+                    if (credentialHex == null || credentialHex.isEmpty()) {
+                        throw new Exception("Activation did not return local credential");
                     }
-
-                    java.util.List<String> responses = new java.util.ArrayList<>();
-                    for (String packet : currentStep.packets) {
-                        byte[] request = CryptoUtils.hexToBytes(packet);
-                        byte[] resp = sendAndWaitForNotification(request);
-                        if (resp == null || resp.length == 0) {
-                            throw new Exception("Door lock returned no activation response");
-                        }
-                        responses.add(CryptoUtils.bytesToHex(resp));
-                    }
-
-                    currentStep = activationApi.submitActivationResponsesSync(currentStep, responses,
-                        "ble", projectId, appId);
+                    cache.saveDoorLock(deviceId, cache.getBleMac(),
+                        credentialHex, parseCredentialId(currentStep.credentialId, cache.getCredentialId()),
+                        projectId, appId);
+                    activationSuccess("Digital key activated");
+                    return;
                 }
 
-                throw new Exception("BLE activation round limit exceeded");
-            } catch (Exception e) {
-                Log.e(TAG, "BLE activation error", e);
-                fail("BLE activation error: " + e.getMessage());
+                java.util.List<String> responses = new java.util.ArrayList<>();
+                for (String packet : currentStep.packets) {
+                    byte[] request = CryptoUtils.hexToBytes(packet);
+                    byte[] resp = sendAndWaitForNotification(request);
+                    if (resp == null || resp.length == 0) {
+                        throw new Exception("Door lock returned no activation response");
+                    }
+                    responses.add(CryptoUtils.bytesToHex(resp));
+                }
+
+                currentStep = activationApi.submitActivationResponsesSync(currentStep, responses,
+                    "ble", projectId, appId);
             }
-        });
+
+            throw new Exception("BLE activation round limit exceeded");
+        } catch (Exception e) {
+            if (operationFinished.get()) {
+                Log.d(TAG, "BLE activation aborted after finish/cancel: " + e.getMessage());
+            } else {
+                Log.e(TAG, "BLE activation error", e);
+            }
+            fail("BLE activation error: " + e.getMessage());
+        }
     }
 
     private void clearActivationState() {
