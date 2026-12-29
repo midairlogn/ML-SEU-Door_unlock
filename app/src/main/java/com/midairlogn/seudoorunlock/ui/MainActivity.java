@@ -714,6 +714,12 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void updateDetailInfo() {
+        // Keep an active error reason visible if a background or manual credential
+        // refresh completes while the error state is showing; the updated details
+        // will appear when the status restores.
+        if (currentTransientStatus == TRANSIENT_ERROR && restoreRunnable != null) {
+            return;
+        }
         StringBuilder detail = new StringBuilder();
         String phone = cache.getPhone();
         if (phone != null && phone.length() >= 5) {
@@ -1383,6 +1389,15 @@ public class MainActivity extends AppCompatActivity {
         if (isFinishing() || isDestroyed() || reloginPromptShowing) return;
         cancelAutoClose(false);
         reloginPromptShowing = true;
+        if (currentTransientStatus != TRANSIENT_ERROR) {
+            int errorColor = ContextCompat.getColor(this, R.color.error);
+            setStatusIcon(R.drawable.ic_warning, errorColor);
+            statusIconContainer.setAlpha(1.0f);
+            stopBreathingAnimation();
+            animateOrbColor(ContextCompat.getColor(this, R.color.error_container));
+            statusPulseView.setAccentColor(errorColor);
+            statusPulseView.setMode(StatusPulseView.Mode.ERROR);
+        }
         tvStatusTitle.setText(R.string.session_expired_relogin_required);
         tvStatusDetail.setText(R.string.session_expired_relogin_detail);
         new AlertDialog.Builder(this)
