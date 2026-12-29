@@ -849,8 +849,6 @@ public class BleUnlockManager {
             wait(Math.max(1, deadline - System.currentTimeMillis()));
         }
         if (!isActiveOp(opId, opFinished)) {
-            waitingForWrite = false;
-            waitingForNotification = false;
             throw new IllegalStateException("BLE operation cancelled");
         }
         if (waitingForWrite) {

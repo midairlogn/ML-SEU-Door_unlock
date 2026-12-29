@@ -1015,7 +1015,7 @@ public class MainActivity extends AppCompatActivity {
         long deadline = savedInstanceState.getLong(STATE_AUTO_CLOSE_DEADLINE, 0);
         if (deadline <= 0) return;
 
-        showSuccessState();
+        showSuccessState(false);
         autoCloseDeadlineUptime = deadline;
         long remaining = deadline - SystemClock.uptimeMillis();
         if (remaining <= 0) {

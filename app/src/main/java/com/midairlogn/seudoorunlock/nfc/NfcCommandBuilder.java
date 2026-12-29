@@ -3,6 +3,7 @@ package com.midairlogn.seudoorunlock.nfc;
 import android.util.Log;
 
 import com.midairlogn.seudoorunlock.crypto.CRC8;
+import com.midairlogn.seudoorunlock.crypto.CryptoUtils;
 import com.midairlogn.seudoorunlock.crypto.KeyDerivation;
 import com.midairlogn.seudoorunlock.crypto.RC4;
 import com.midairlogn.seudoorunlock.model.DoorResponse;
@@ -94,19 +95,11 @@ public final class NfcCommandBuilder {
                 if (b != 0) { hasNonZero = true; break; }
             }
             if (hasNonZero) {
-                updatedCredentialHex = bytesToHex(credBytes).toUpperCase(java.util.Locale.ROOT);
+                updatedCredentialHex = CryptoUtils.bytesToHex(credBytes);
             }
         }
 
         return new DoorResponse(commandId, payloadSize, resultCode, crcValid, plainPayload, updatedCredentialHex);
-    }
-
-    private static String bytesToHex(byte[] bytes) {
-        StringBuilder sb = new StringBuilder();
-        for (byte b : bytes) {
-            sb.append(String.format("%02x", b & 0xFF));
-        }
-        return sb.toString();
     }
 
     private static byte[] littleEndianInt(int value) {
@@ -119,20 +112,11 @@ public final class NfcCommandBuilder {
     }
 
     public static byte[] hexToBytes(String hex) {
-        if (hex == null || hex.isEmpty()) return new byte[0];
-        hex = hex.replaceAll("\\s+", "");
-        if (hex.length() % 2 != 0) {
-            hex = "0" + hex;
-        }
-        byte[] bytes = new byte[hex.length() / 2];
         try {
-            for (int i = 0; i < bytes.length; i++) {
-                bytes[i] = (byte) Integer.parseInt(hex.substring(i * 2, i * 2 + 2), 16);
-            }
-        } catch (NumberFormatException e) {
+            return CryptoUtils.hexToBytes(hex);
+        } catch (IllegalArgumentException e) {
             Log.e(TAG, "Invalid hex string", e);
             return new byte[0];
         }
-        return bytes;
     }
 }
