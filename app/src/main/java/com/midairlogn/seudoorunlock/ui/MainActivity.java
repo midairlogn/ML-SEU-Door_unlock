@@ -305,7 +305,13 @@ public class MainActivity extends AppCompatActivity {
         showSuccessState();
         btnBleUnlock.setEnabled(true);
         if (!scheduleAutoClose()) {
-            showToast(message, Toast.LENGTH_SHORT);
+            if (BleUnlockManager.MSG_DOOR_OPENED_REFRESHED.equals(message)) {
+                showToast(R.string.credential_refreshed_auto, Toast.LENGTH_SHORT);
+            } else if (BleUnlockManager.MSG_DOOR_OPENED.equals(message)) {
+                showToast(R.string.unlock_success, Toast.LENGTH_SHORT);
+            } else {
+                showToast(message, Toast.LENGTH_SHORT);
+            }
         }
     }
 
@@ -319,6 +325,14 @@ public class MainActivity extends AppCompatActivity {
         boolean signInRequired = isSignInRequiredMessage(message);
         if (signInRequired) {
             message = getString(R.string.session_expired_relogin_required);
+        } else if (BleUnlockManager.MSG_BLE_DISABLED.equals(message)) {
+            message = getString(R.string.ble_disabled);
+        } else if (BleUnlockManager.MSG_NO_CREDENTIALS.equals(message)) {
+            message = getString(R.string.err_credential_unavailable);
+        } else if (BleUnlockManager.MSG_DEVICE_NOT_FOUND.equals(message)) {
+            message = getString(R.string.ble_device_not_found);
+        } else if (BleUnlockManager.MSG_CONNECT_TIMEOUT.equals(message)) {
+            message = getString(R.string.ble_connect_timeout);
         }
         showErrorState(message);
         btnBleUnlock.setEnabled(true);

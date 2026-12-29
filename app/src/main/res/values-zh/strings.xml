@@ -24,6 +24,8 @@
     <string name="nfc_error">NFC通信错误</string>
     <string name="ble_connecting">连接中…</string>
     <string name="ble_error">蓝牙连接失败</string>
+    <string name="ble_device_not_found">附近未找到门锁</string>
+    <string name="ble_connect_timeout">连接超时</string>
     <string name="network_error">网络错误，请重试</string>
     <string name="nfc_no_response_retap">门锁未响应，请将手机移开后重新贴靠门锁</string>
     <string name="not_a_door_tag">这不是门锁标签</string>

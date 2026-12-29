@@ -24,6 +24,8 @@
     <string name="nfc_error">NFC communication error</string>
     <string name="ble_connecting">Connecting…</string>
     <string name="ble_error">Bluetooth connection failed</string>
+    <string name="ble_device_not_found">Door lock not found nearby</string>
+    <string name="ble_connect_timeout">Connection timed out</string>
     <string name="network_error">Network error. Please try again.</string>
     <string name="nfc_no_response_retap">Door did not respond. Lift the phone and tap the lock again.</string>
     <string name="not_a_door_tag">Not a door lock tag</string>

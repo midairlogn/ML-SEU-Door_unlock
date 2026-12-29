@@ -63,6 +63,13 @@ public class BleUnlockManager {
     private static final int RESULT_OFFLINE_EXHAUSTED = 25;
     private static final int RESULT_NEED_KEY_UPDATE = 27;
 
+    public static final String MSG_BLE_DISABLED = "zl_msg_ble_disabled";
+    public static final String MSG_NO_CREDENTIALS = "zl_msg_ble_no_credentials";
+    public static final String MSG_DEVICE_NOT_FOUND = "zl_msg_ble_device_not_found";
+    public static final String MSG_CONNECT_TIMEOUT = "zl_msg_ble_connect_timeout";
+    public static final String MSG_DOOR_OPENED = "zl_msg_ble_door_opened";
+    public static final String MSG_DOOR_OPENED_REFRESHED = "zl_msg_ble_door_opened_refreshed";
+
     public interface BleCallback {
         void onSuccess(String message);
         void onActivationSuccess(String message);
@@ -143,7 +150,7 @@ public class BleUnlockManager {
         activeSessionRevision = cache.getSessionRevision();
         if (bluetoothAdapter == null || !bluetoothAdapter.isEnabled()) {
             isProcessing.set(false);
-            callback.onError("Bluetooth not available or not enabled");
+            callback.onError(MSG_BLE_DISABLED);
             return;
         }
 
@@ -157,7 +164,7 @@ public class BleUnlockManager {
         int deviceId = cache.getDeviceId();
         if (deviceId == 0) {
             isProcessing.set(false);
-            callback.onError("No door lock credentials cached");
+            callback.onError(MSG_NO_CREDENTIALS);
             return;
         }
 
@@ -169,7 +176,7 @@ public class BleUnlockManager {
         String credentialHex = cache.getCredentialHex();
         if (credentialHex.isEmpty()) {
             isProcessing.set(false);
-            callback.onError("No door lock credentials cached");
+            callback.onError(MSG_NO_CREDENTIALS);
             return;
         }
 
@@ -190,7 +197,7 @@ public class BleUnlockManager {
 
         // Fallback: scan for device
         Log.d(TAG, "Cached MAC failed or empty, starting scan");
-        startScanAndConnect();
+        startScanAndConnect(opId);
     }
 
     /**
@@ -204,6 +211,7 @@ public class BleUnlockManager {
     public void cancel() {
         if (!isProcessing.get()) return;
         if (!operationFinished.compareAndSet(false, true)) return;
+        currentOpId.incrementAndGet();
         isProcessing.set(false);
         clearActivationState();
         cleanupGatt();
@@ -240,7 +248,7 @@ public class BleUnlockManager {
         connectAttempt++;
         String address = safeDeviceAddress(targetDevice);
         Log.d(TAG, "Connecting to " + (address.isEmpty() ? "unknown" : address) + " attempt " + connectAttempt);
-        scheduleTimeout(CONNECT_TIMEOUT_MS, "Connection timed out");
+        scheduleTimeout(CONNECT_TIMEOUT_MS, MSG_CONNECT_TIMEOUT);
         try {
             bluetoothGatt = targetDevice.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE);
             if (bluetoothGatt == null) {
@@ -263,14 +271,18 @@ public class BleUnlockManager {
             scanFallbackOnConnectFailure = false;
             targetDevice = null;
             connectAttempt = 0;
-            startScanAndConnect();
+            startScanAndConnect(currentOpId.get());
         } else {
             fail(message);
         }
     }
 
     @SuppressLint("MissingPermission")
-    private void startScanAndConnect() {
+    private void startScanAndConnect(int opId) {
+        if (!isProcessing.get() || opId != currentOpId.get() || operationFinished.get()) {
+            Log.d(TAG, "Ignoring BLE scan start: attempt finished or cancelled");
+            return;
+        }
         int cachedDeviceId = cache.getDeviceId();
         String targetName = "XN-" + cachedDeviceId;
         String targetAddress = cache.getBleMac().toUpperCase(Locale.ROOT).replace(":", "").replace("-", "");
@@ -290,6 +302,9 @@ public class BleUnlockManager {
         ScanCallback scanCallback = new ScanCallback() {
             @Override
             public void onScanResult(int callbackType, ScanResult result) {
+                if (!isProcessing.get() || opId != currentOpId.get() || operationFinished.get()) {
+                    return;
+                }
                 BluetoothDevice device = result.getDevice();
                 ScanRecord scanRecord = result.getScanRecord();
                 String deviceName = scanRecord != null && scanRecord.getDeviceName() != null
@@ -315,7 +330,10 @@ public class BleUnlockManager {
                     Log.d(TAG, "Found device: " + (deviceName != null ? deviceName : deviceAddress)
                         + " match=" + (nameMatch ? "name" : addrMatch ? "address" : "deviceId"));
                     int resolvedDeviceId = advertisedDeviceId != 0 ? advertisedDeviceId : cachedDeviceId;
-                    mainHandler.post(() -> connectToDevice(device, resolvedDeviceId));
+                    mainHandler.post(() -> {
+                        if (opId != currentOpId.get() || operationFinished.get()) return;
+                        connectToDevice(device, resolvedDeviceId);
+                    });
                 }
             }
         };
@@ -336,13 +354,14 @@ public class BleUnlockManager {
         }
 
         timeoutHandler.postDelayed(() -> {
+            if (opId != currentOpId.get() || operationFinished.get()) return;
             stopActiveScan();
             if (bluetoothGatt == null && pendingCallback != null && matched.compareAndSet(false, true)) {
                 if (fallbackDevice[0] != null) {
                     Log.d(TAG, "Using BLE service UUID fallback: " + safeDeviceAddress(fallbackDevice[0]));
                     connectToDevice(fallbackDevice[0], fallbackDeviceId[0]);
                 } else {
-                    fail("Device not found nearby");
+                    fail(MSG_DEVICE_NOT_FOUND);
                 }
             }
         }, SCAN_TIMEOUT_MS);
@@ -480,7 +499,8 @@ public class BleUnlockManager {
                 return;
             }
             Log.d(TAG, "Notifications enabled, starting unlock flow");
-            mainHandler.post(() -> startUnlockFlow());
+            final int opId = currentOpId.get();
+            mainHandler.post(() -> startUnlockFlow(opId));
         }
 
         @Override
@@ -522,10 +542,10 @@ public class BleUnlockManager {
         }
     };
 
-    private void startUnlockFlow() {
-        // The onDescriptorWrite post can land after cancel(): without a live attempt
-        // there is nothing to run (the GATT was closed), so don't start the executor task.
-        if (!isProcessing.get()) return;
+    private void startUnlockFlow(int opId) {
+        // The onDescriptorWrite post can land after cancel() or a new unlock():
+        // verify this callback still owns the active operation.
+        if (!isProcessing.get() || opId != currentOpId.get() || operationFinished.get()) return;
         executor.execute(() -> {
             try {
                 unlockFlowStarted = true;
@@ -543,7 +563,7 @@ public class BleUnlockManager {
                 int resultCode = openResponse.getResultCode();
 
                 if (openResponse.isSuccess()) {
-                    success("Door opened successfully");
+                    success(MSG_DOOR_OPENED);
                 } else if (resultCode == RESULT_EXPIRED || resultCode == RESULT_OFFLINE_EXHAUSTED
                         || resultCode == RESULT_NEED_KEY_UPDATE) {
                     handleStaleCredential(deviceId, projectId, resultCode, credentialHex);
@@ -573,11 +593,9 @@ public class BleUnlockManager {
         Log.d(TAG, "Lock reported stale credential (code " + staleCode + "), refreshing");
         try {
             String refreshed = null;
-            boolean lockRefetched = false;
             if (staleCode == RESULT_NEED_KEY_UPDATE) {
                 try {
                     refreshed = refetchCredentialFromLock(deviceId);
-                    lockRefetched = true;
                 } catch (Exception lockErr) {
                     Log.w(TAG, "Lock-side credential refetch failed, refreshing online", lockErr);
                 }
@@ -600,9 +618,10 @@ public class BleUnlockManager {
                     });
             }
 
+            if (operationFinished.get()) return;
             BleResponse retry = performOpenSequence(deviceId, projectId, refreshed);
             if (retry.isSuccess()) {
-                success("Door opened (after credential refresh)");
+                success(MSG_DOOR_OPENED_REFRESHED);
             } else {
                 fail("Open door failed after refresh: " + retry.getErrorMessage());
             }
@@ -1130,7 +1149,7 @@ public class BleUnlockManager {
                             Log.w(TAG, "Cached BLE MAC is invalid during activation, falling back to scan", e);
                         }
                     }
-                    startScanAndConnect();
+                    startScanAndConnect(opId);
                 }
                 @Override
                 public void onError(String message) {
@@ -1216,8 +1235,11 @@ public class BleUnlockManager {
     private volatile boolean isActivationFlow = false;
 
     public void onDestroy() {
+        currentOpId.incrementAndGet();
+        operationFinished.set(true);
         cleanupGatt();
         isProcessing.set(false);
+        clearActivationState();
         pendingCallback = null;
     }
 }
