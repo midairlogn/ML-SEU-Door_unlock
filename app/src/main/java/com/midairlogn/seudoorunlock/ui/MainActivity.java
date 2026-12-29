@@ -276,22 +276,26 @@ public class MainActivity extends AppCompatActivity {
         if (NfcUnlockManager.MSG_TAG_NOT_A_DOOR_LOCK.equals(message)) {
             showToast(R.string.not_a_door_tag, Toast.LENGTH_SHORT);
             setBusy(false);
+            updateStatusDisplay();
             return;
         }
         if (NfcUnlockManager.MSG_TAG_UNREADABLE.equals(message)) {
             showToast(R.string.nfc_tag_unreadable, Toast.LENGTH_SHORT);
             setBusy(false);
+            updateStatusDisplay();
             return;
         }
         if (NfcUnlockManager.MSG_NOT_NFC_A.equals(message)) {
             showToast(R.string.nfc_not_nfca_tag, Toast.LENGTH_SHORT);
             setBusy(false);
+            updateStatusDisplay();
             return;
         }
         if (NfcUnlockManager.MSG_DOOR_NO_RESPONSE.equals(message)
                 && (!unlockStarted || !METHOD_NFC.equals(selectedMethod))) {
             showToast(R.string.nfc_no_response_retap, Toast.LENGTH_SHORT);
             setBusy(false);
+            updateStatusDisplay();
             return;
         }
         boolean signInRequired = isSignInRequiredMessage(message);
@@ -609,10 +613,13 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void updateStatusDisplay() {
-        // Keep an active unlock result (success/error) or in-flight attempt visible when
-        // switching tabs or receiving adapter updates; only refresh tab-specific buttons.
+        // Keep an active unlock result (success/error) or confirmed in-flight attempt
+        // visible when switching tabs or receiving adapter updates; only refresh
+        // tab-specific buttons. Use hasActiveUnlock() instead of isProcessing() so an
+        // unconfirmed NFC tag still being probed does not block a manual tab switch
+        // from updating the icon and status text.
         if ((currentTransientStatus != TRANSIENT_NONE && restoreRunnable != null)
-                || isBusy || getNfcManager().isProcessing() || getBleManager().isProcessing()) {
+                || isBusy || getNfcManager().hasActiveUnlock() || getBleManager().isProcessing()) {
             updateMethodControls();
             return;
         }
@@ -1037,7 +1044,7 @@ public class MainActivity extends AppCompatActivity {
             btnBleUnlock.setEnabled(false);
             // Symmetry with attemptBleUnlock; a fresh instance normally has nothing pending.
             cancelStatusRestore();
-            startConnectingAnimation();
+            resetStatusHeroForAttempt(false);
         }
     }
 
@@ -1159,7 +1166,7 @@ public class MainActivity extends AppCompatActivity {
             }
             enableNfcReaderModeIfIdle();
             if (autoCloseRunnable == null && restoreRunnable == null && !isBusy
-                    && !getNfcManager().isProcessing() && !getBleManager().isProcessing()) {
+                    && !getNfcManager().hasActiveUnlock() && !getBleManager().isProcessing()) {
                 updateStatusDisplay();
             }
             maybeAutoRefreshCredential();
