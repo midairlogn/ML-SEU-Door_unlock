@@ -30,8 +30,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.SynchronousQueue;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -81,16 +79,20 @@ public class NfcUnlockManager {
      * of the new event being swallowed by a busy gate.
      */
     private final AtomicInteger lastOpId = new AtomicInteger(0);
-    private boolean readerModeEnabled = false;
+    private volatile boolean readerModeEnabled = false;
     private final AtomicBoolean isProcessing = new AtomicBoolean(false);
 
     /** Weakly held activity used for reader-mode toggles during recovery. */
-    private WeakReference<Activity> readerHostRef;
+    private volatile WeakReference<Activity> readerHostRef;
     /** True while the host activity is resumed; a paused host must not be toggled. */
     private volatile boolean readerHostActive = false;
 
     /** Armed while the recovery loop waits for the stack to re-report the tag. */
-    private final AtomicReference<SynchronousQueue<Tag>> recoveryWaiter = new AtomicReference<>(null);
+    private final AtomicReference<RecoveryWaiter> recoveryWaiter = new AtomicReference<>(null);
+
+    /** Brief grace window for rotation / cold-start onResume to attach a reader host. */
+    private static final long HOST_ATTACH_WAIT_MS = 600L;
+    private static final long HOST_ATTACH_POLL_MS = 50L;
 
     public NfcUnlockManager(android.content.Context context, CredentialCache cache) {
         this.cache = cache;
@@ -232,7 +234,9 @@ public class NfcUnlockManager {
         try {
             nfcAdapter.enableReaderMode(activity, tag -> mainHandler.post(onTagDiscovered),
                 readerModeFlags(), readerModeOptions());
+            readerModeEnabled = true;
         } catch (RuntimeException e) {
+            readerModeEnabled = false;
             Log.w(TAG, "Failed to arm the tag watch", e);
         }
     }
@@ -243,6 +247,8 @@ public class NfcUnlockManager {
             nfcAdapter.disableReaderMode(activity);
         } catch (RuntimeException e) {
             Log.w(TAG, "Failed to disarm the tag watch", e);
+        } finally {
+            readerModeEnabled = false;
         }
     }
 
@@ -261,7 +267,7 @@ public class NfcUnlockManager {
     private void onReaderModeTagDiscovered(Tag tag) {
         // While the recovery loop waits for the stack to re-report the tag, hand the
         // event straight to it instead of starting another pipeline run.
-        SynchronousQueue<Tag> waiter = recoveryWaiter.get();
+        RecoveryWaiter waiter = recoveryWaiter.get();
         if (waiter != null && waiter.offer(tag)) {
             return;
         }
@@ -297,6 +303,9 @@ public class NfcUnlockManager {
         }
 
         final int opId = lastOpId.incrementAndGet();
+        // Wake any superseded recovery poll immediately so the new tag is not queued
+        // behind the old timeout (and so a reader-mode tag isn't swallowed by it).
+        cancelRecoveryWaiter();
         isProcessing.set(true);
         final AtomicBoolean opFinished = new AtomicBoolean(false);
 
@@ -383,7 +392,7 @@ public class NfcUnlockManager {
             }
 
             if (cache.requiresDigitalCredentialActivation()) {
-                runActivation(nfcA, deviceId, opId, opFinished);
+                runActivation(nfcA, deviceId, source == NfcTagSource.INTENT, opId, opFinished);
                 return new AttemptResult(true, deviceId);
             }
 
@@ -426,6 +435,7 @@ public class NfcUnlockManager {
         final long sessionRevision = cache.getSessionRevision();
         String currentCredential = credentialHex;
         boolean refreshedCredential = false;
+        boolean onlineRefreshed = false;
 
         for (int round = 0; round < NfcOpenPolicy.MAX_OPEN_ROUNDS; round++) {
             abortIfSuperseded(opId);
@@ -452,9 +462,17 @@ public class NfcUnlockManager {
             }
 
             if (resp.isStaleCredential()) {
+                boolean useFrameKey = resp.resultCode == 27 && resp.updatedCredentialHex != null;
+                if (!useFrameKey && onlineRefreshed) {
+                    deliverError(opId, opFinished, resp.getErrorMessage());
+                    return;
+                }
                 String next = resolveStaleCredential(sessionRevision, deviceId, resp,
                     currentCredential, opId, opFinished);
                 if (next == null) return;
+                if (!useFrameKey) {
+                    onlineRefreshed = true;
+                }
                 currentCredential = next;
                 refreshedCredential = true;
                 continue;
@@ -535,15 +553,29 @@ public class NfcUnlockManager {
             Log.w(TAG, "Skipping rotated key persist: signed-in account changed");
             return;
         }
+        int cachedDeviceId = cache.getDeviceId();
+        if (cachedDeviceId != 0 && cachedDeviceId != deviceId) {
+            Log.w(TAG, "Skipping rotated key persist: tag device_id=" + deviceId
+                + " differs from cached=" + cachedDeviceId);
+            return;
+        }
         cache.saveDoorLock(deviceId, cache.getBleMac(), credentialHex, cache.getCredentialId());
+        cache.updateTimestamp();
         Log.d(TAG, "Persisted rotated chain key");
+    }
+
+    private void cancelRecoveryWaiter() {
+        RecoveryWaiter waiter = recoveryWaiter.getAndSet(null);
+        if (waiter != null) {
+            waiter.cancel();
+        }
     }
 
     public void onDestroy() {
         pendingCallback = null;
         // Invalidate any in-flight attempt; its next checkpoint gives it up.
         lastOpId.incrementAndGet();
-        recoveryWaiter.set(null);
+        cancelRecoveryWaiter();
         readerHostRef = null;
         readerHostActive = false;
         isProcessing.set(false);
@@ -693,32 +725,55 @@ public class NfcUnlockManager {
     }
 
     /**
+     * Waits briefly for an active reader host during rotation or cold-start onResume
+     * transitions so recovery isn't aborted unnecessarily.
+     */
+    private Activity awaitActiveReaderHost(int opId) {
+        long deadline = System.currentTimeMillis() + HOST_ATTACH_WAIT_MS;
+        while (isCurrent(opId)) {
+            Activity host = readerHostRef != null ? readerHostRef.get() : null;
+            if (host != null && readerHostActive && !host.isFinishing() && !host.isDestroyed()) {
+                return host;
+            }
+            if (System.currentTimeMillis() >= deadline) {
+                return null;
+            }
+            sleepQuietly(HOST_ATTACH_POLL_MS);
+        }
+        return null;
+    }
+
+    /**
      * Recovery: toggle the reader off and on to force the NFC stack to re-evaluate the
      * tag still present in the field, waiting a short window each round for the
      * re-reported tag. Returns the tag on success, or null when no round produced one.
      */
     private Tag awaitRecoveredTag(int opId) {
-        Activity host = readerHostRef != null ? readerHostRef.get() : null;
-        if (host == null || !readerHostActive || host.isFinishing() || host.isDestroyed()) {
-            return null;
-        }
-        final Activity activity = host;
-
         for (int round = 0; round < NfcOpenPolicy.RECOVERY_ROUNDS; round++) {
-            if (!isCurrent(opId) || !readerHostActive) return null;
+            if (!isCurrent(opId)) return null;
+            Activity activity = awaitActiveReaderHost(opId);
+            if (activity == null) {
+                return null;
+            }
 
-            SynchronousQueue<Tag> waiter = new SynchronousQueue<>();
+            RecoveryWaiter waiter = new RecoveryWaiter();
             recoveryWaiter.set(waiter);
             try {
-                mainHandler.post(() -> disableReaderMode(activity));
-                sleepQuietly(NfcOpenPolicy.RECOVERY_TOGGLE_GAP_MS);
+                // Schedule the re-enable relative to when disable actually executes on
+                // the main thread so a busy main loop cannot collapse the gap to 0 ms.
                 mainHandler.post(() -> {
-                    if (readerHostActive && !activity.isFinishing() && !activity.isDestroyed()) {
-                        enableReaderModeNow(activity);
-                    }
+                    if (!isCurrent(opId) || !isCurrentActiveHost(activity)) return;
+                    disableReaderMode(activity);
+                    mainHandler.postDelayed(() -> {
+                        if (isCurrent(opId) && isCurrentActiveHost(activity)) {
+                            enableReaderModeNow(activity);
+                        }
+                    }, NfcOpenPolicy.RECOVERY_TOGGLE_GAP_MS);
                 });
-                Tag recovered = waiter.poll(NfcOpenPolicy.RECOVERY_DISCOVERY_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                Tag recovered = waiter.await(
+                    NfcOpenPolicy.RECOVERY_TOGGLE_GAP_MS + NfcOpenPolicy.RECOVERY_DISCOVERY_TIMEOUT_MS);
                 if (recovered != null) return recovered;
+                if (!isCurrent(opId)) return null;
                 Log.d(TAG, "Recovery round " + (round + 1) + ": tag not re-reported");
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
@@ -727,9 +782,16 @@ public class NfcUnlockManager {
                 // If onTagDiscovered completes this waiter right after the give-up,
                 // offer() fails and the tag falls through to a normal pipeline run.
                 recoveryWaiter.compareAndSet(waiter, null);
+                waiter.cancel();
             }
         }
         return null;
+    }
+
+    private boolean isCurrentActiveHost(Activity activity) {
+        Activity current = readerHostRef != null ? readerHostRef.get() : null;
+        return readerHostActive && current == activity
+            && !activity.isFinishing() && !activity.isDestroyed();
     }
 
     private int getEffectiveProjectId() {
@@ -754,7 +816,8 @@ public class NfcUnlockManager {
      * Digital-key activation (command/create → transceive → command/parse) executed on
      * the already-open tag session.
      */
-    private void runActivation(NfcA nfcA, int deviceId, int opId, AtomicBoolean opFinished)
+    private void runActivation(NfcA nfcA, int deviceId, boolean verifyTagMemory,
+                               int opId, AtomicBoolean opFinished)
             throws NfcCommException, NfcSupersedException {
         CredentialApi activationApi = new CredentialApi(cache);
         final long sessionRevision = cache.getSessionRevision();
@@ -762,12 +825,16 @@ public class NfcUnlockManager {
             abortIfSuperseded(opId);
             nfcA.setTimeout(ACTIVATION_TIMEOUT_MS);
 
-            // The tag itself must carry the lock being activated for.
-            int tagDeviceId = readDeviceIdFromTag(nfcA);
-            if (tagDeviceId != deviceId) {
-                deliverError(opId, opFinished, "NFC tag device_id=" + tagDeviceId
-                    + " does not match cached door lock " + deviceId);
-                return;
+            // For intent-dispatched tags the deviceId came from the intent NDEF; confirm
+            // against tag memory once before activating. Reader-mode/recovery paths
+            // already read tag memory in attemptOnTag().
+            if (verifyTagMemory) {
+                int tagDeviceId = readDeviceIdFromTag(nfcA);
+                if (tagDeviceId != deviceId) {
+                    deliverError(opId, opFinished, "NFC tag device_id=" + tagDeviceId
+                        + " does not match cached door lock " + deviceId);
+                    return;
+                }
             }
 
             if (shouldResolveProjectIds()) {
@@ -884,6 +951,34 @@ public class NfcUnlockManager {
     /** Recoverable communication failure: the lock or tag did not answer. */
     private static final class NfcCommException extends Exception {
         NfcCommException(String message) { super(message); }
+    }
+
+    /** Cancellable one-shot handoff for the tag re-reported during reader recovery. */
+    private static final class RecoveryWaiter {
+        private Tag tag;
+        private boolean cancelled;
+
+        synchronized boolean offer(Tag discoveredTag) {
+            if (cancelled || tag != null) return false;
+            tag = discoveredTag;
+            notifyAll();
+            return true;
+        }
+
+        synchronized void cancel() {
+            cancelled = true;
+            notifyAll();
+        }
+
+        synchronized Tag await(long timeoutMs) throws InterruptedException {
+            long deadline = System.currentTimeMillis() + timeoutMs;
+            while (tag == null && !cancelled) {
+                long remaining = deadline - System.currentTimeMillis();
+                if (remaining <= 0) return null;
+                wait(remaining);
+            }
+            return cancelled ? null : tag;
+        }
     }
 
     /** Checkpoint signal: a newer tag event superseded this attempt. */

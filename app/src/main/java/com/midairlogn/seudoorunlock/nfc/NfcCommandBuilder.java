@@ -125,8 +125,13 @@ public final class NfcCommandBuilder {
             hex = "0" + hex;
         }
         byte[] bytes = new byte[hex.length() / 2];
-        for (int i = 0; i < bytes.length; i++) {
-            bytes[i] = (byte) Integer.parseInt(hex.substring(i * 2, i * 2 + 2), 16);
+        try {
+            for (int i = 0; i < bytes.length; i++) {
+                bytes[i] = (byte) Integer.parseInt(hex.substring(i * 2, i * 2 + 2), 16);
+            }
+        } catch (NumberFormatException e) {
+            Log.e(TAG, "Invalid hex string", e);
+            return new byte[0];
         }
         return bytes;
     }
