@@ -80,7 +80,8 @@ public class SecurePrefs {
         return keyReady;
     }
 
-    private void initKey() {
+    private synchronized void initKey() {
+        if (keyReady && secretKey != null) return;
         try {
             KeyStore keyStore = KeyStore.getInstance(ANDROID_KEYSTORE);
             keyStore.load(null);

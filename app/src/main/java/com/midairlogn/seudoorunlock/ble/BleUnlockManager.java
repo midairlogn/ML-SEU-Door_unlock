@@ -91,6 +91,7 @@ public class BleUnlockManager {
     private volatile ScanCallback activeScanCallback;
     private volatile int connectAttempt;
     private volatile int activeDeviceId;
+    private volatile long activeSessionRevision;
     private volatile boolean unlockFlowStarted;
     private final AtomicBoolean operationFinished = new AtomicBoolean(false);
     private volatile boolean scanFallbackOnConnectFailure;
@@ -139,6 +140,7 @@ public class BleUnlockManager {
             return;
         }
         final int opId = currentOpId.incrementAndGet();
+        activeSessionRevision = cache.getSessionRevision();
         if (bluetoothAdapter == null || !bluetoothAdapter.isEnabled()) {
             isProcessing.set(false);
             callback.onError("Bluetooth not available or not enabled");
@@ -761,8 +763,7 @@ public class BleUnlockManager {
             throw new BleProtocolException("Door lock returned invalid refreshed credential");
         }
 
-        long sessionRevision = cache.getSessionRevision();
-        if (!cache.isSessionRevision(sessionRevision)) {
+        if (!cache.isSessionRevision(activeSessionRevision)) {
             throw new BleProtocolException("Signed-in account changed");
         }
         cache.saveDoorLock(deviceId, cache.getBleMac(), hex, cache.getCredentialId());
@@ -1153,9 +1154,13 @@ public class BleUnlockManager {
                     if (credentialHex == null || credentialHex.isEmpty()) {
                         throw new Exception("Activation did not return local credential");
                     }
+                    if (!cache.isSessionRevision(activeSessionRevision)) {
+                        throw new Exception("Signed-in account changed");
+                    }
                     cache.saveDoorLock(deviceId, cache.getBleMac(),
                         credentialHex, parseCredentialId(currentStep.credentialId, cache.getCredentialId()),
                         projectId, appId);
+                    cache.updateTimestamp();
                     activationSuccess("Digital key activated");
                     return;
                 }

@@ -259,7 +259,7 @@ public class CredentialApi {
                 .addQueryParameter("identitycode", cache.getIdentityCode());
 
             return parseCredentialRecord(
-                executeBusinessGetData(credBuilder, projectId, appId, fastCallTimeout));
+                executeBusinessGetData(credBuilder, projectId, appId, fastCallTimeout), "");
         } catch (Exception e) {
             if (isApiSignError(e)) throw e;
             Log.w(TAG, "Failed to fetch staff credentials", e);
@@ -286,7 +286,8 @@ public class CredentialApi {
                 credBuilder.addQueryParameter("device_id", deviceId);
             }
 
-            return parseCredentialRecord(executeBusinessGetData(credBuilder, projectId, appId, fastCallTimeout));
+            return parseCredentialRecord(
+                executeBusinessGetData(credBuilder, projectId, appId, fastCallTimeout), deviceId);
         } catch (Exception e) {
             if (isApiSignError(e)) throw e;
             Log.w(TAG, "Failed to fetch credential from credentials endpoint", e);
@@ -305,7 +306,7 @@ public class CredentialApi {
                 .addQueryParameter("user_id", cache.getUserId())
                 .addQueryParameter("identitycode", cache.getIdentityCode());
 
-            return parseCredentialRecord(executeBusinessGetData(lockBuilder, projectId, appId));
+            return parseCredentialRecord(executeBusinessGetData(lockBuilder, projectId, appId), "");
         } catch (Exception e) {
             if (isApiSignError(e)) throw e;
             Log.w(TAG, "Failed to fetch door lock list", e);
@@ -328,6 +329,7 @@ public class CredentialApi {
                     return;
                 }
 
+                long sessionRevision = cache.getSessionRevision();
                 int projectId = cache.getProjectId();
                 int appId = cache.getAppId();
                 int deviceId = cache.getDeviceId();
@@ -337,7 +339,6 @@ public class CredentialApi {
                     appId = resolvedIds[1];
                 }
 
-                long sessionRevision = cache.getSessionRevision();
                 CredentialRecord record = fetchDoorLockCredentialRecord(serverUrl,
                     String.valueOf(deviceId), projectId, appId);
 
@@ -404,6 +405,7 @@ public class CredentialApi {
         String serverUrl = ApiClient.normalizeServerUrl(cache.getServerUrl());
         if (serverUrl.isEmpty()) throw new CredentialRefreshException("No server URL");
 
+        long sessionRevision = cache.getSessionRevision();
         int projectId = cache.getProjectId();
         int appId = cache.getAppId();
         int deviceId = cache.getDeviceId();
@@ -412,7 +414,6 @@ public class CredentialApi {
             projectId = ids[0];
             appId = ids[1];
         }
-        long sessionRevision = cache.getSessionRevision();
 
         CredentialRecord record;
         try {
@@ -475,7 +476,8 @@ public class CredentialApi {
                 .addQueryParameter("user_id", cache.getUserId())
                 .addQueryParameter("identitycode", cache.getIdentityCode());
 
-            return parseCredentialRecord(executeBusinessGetData(urlBuilder, projectId, appId, fastCallTimeout));
+            return parseCredentialRecord(
+                executeBusinessGetData(urlBuilder, projectId, appId, fastCallTimeout), "");
         } catch (Exception e) {
             if (isApiSignError(e)) throw e;
             Log.w(TAG, "Failed to fetch accommodation details", e);
@@ -919,22 +921,56 @@ public class CredentialApi {
         return upper.matches("^[0-9A-F]{64}$") ? upper : null;
     }
 
-    private static CredentialRecord parseCredentialRecord(String dataStr) throws JSONException {
+    private static CredentialRecord parseCredentialRecord(String dataStr, String preferredDeviceId)
+            throws JSONException {
         String trimmed = dataStr.trim();
-        JSONObject record;
+        JSONArray candidates = null;
+        JSONObject single = null;
         if (trimmed.startsWith("[")) {
-            JSONArray array = new JSONArray(trimmed);
-            record = array.length() > 0 ? array.optJSONObject(0) : null;
+            candidates = new JSONArray(trimmed);
         } else {
             JSONObject root = new JSONObject(trimmed);
             JSONArray rows = root.optJSONArray("rows");
             JSONArray data = root.optJSONArray("data");
             if (rows != null && rows.length() > 0) {
-                record = rows.optJSONObject(0);
+                candidates = rows;
             } else if (data != null && data.length() > 0) {
-                record = data.optJSONObject(0);
+                candidates = data;
             } else {
-                record = root;
+                single = root;
+            }
+        }
+
+        JSONObject record = single;
+        if (candidates != null && candidates.length() > 0) {
+            JSONObject matchingDevice = null;
+            JSONObject firstValidHex = null;
+            for (int i = 0; i < candidates.length(); i++) {
+                JSONObject row = candidates.optJSONObject(i);
+                if (row == null) continue;
+                String rowDeviceId = findString(row, "device_id", "deviceId");
+                String rowCred = findString(row, "credential", "chain_key", "chainKey");
+                boolean validHex = normalizeCredentialHex(rowCred) != null;
+                if (preferredDeviceId != null && !preferredDeviceId.isEmpty()
+                        && preferredDeviceId.equals(rowDeviceId)) {
+                    if (validHex) {
+                        record = row;
+                        break;
+                    }
+                    if (matchingDevice == null) matchingDevice = row;
+                }
+                if (validHex && firstValidHex == null) {
+                    firstValidHex = row;
+                }
+            }
+            if (record == null) {
+                if (matchingDevice != null) {
+                    record = matchingDevice;
+                } else if (firstValidHex != null) {
+                    record = firstValidHex;
+                } else {
+                    record = candidates.optJSONObject(0);
+                }
             }
         }
         if (record == null) return CredentialRecord.EMPTY;

@@ -894,13 +894,19 @@ public class MainActivity extends AppCompatActivity {
         long remaining = deadline - SystemClock.uptimeMillis();
         if (remaining <= 0) return;
 
+        long fullDelay;
         if (status == TRANSIENT_SUCCESS) {
             showSuccessState();
+            fullDelay = STATUS_RESTORE_DELAY_MS;
         } else if (status == TRANSIENT_ERROR) {
             String message = savedInstanceState.getString(STATE_TRANSIENT_MESSAGE, "");
             showErrorState(message);
+            fullDelay = ERROR_RESTORE_DELAY_MS;
+        } else {
+            return;
         }
         scheduleStatusRestore(remaining);
+        pendingStatusRestoreDelay = fullDelay;
     }
 
     private void restoreBusyState(Bundle savedInstanceState) {

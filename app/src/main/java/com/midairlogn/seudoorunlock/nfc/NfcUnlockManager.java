@@ -871,6 +871,7 @@ public class NfcUnlockManager {
                         cache.saveDoorLock(deviceId, cache.getBleMac(), credentialHex,
                             parseCredentialId(currentStep.credentialId, cache.getCredentialId()),
                             projectId, appId);
+                        cache.updateTimestamp();
                     }
                     deliverSuccess(opId, opFinished, null, false);
                     return;
