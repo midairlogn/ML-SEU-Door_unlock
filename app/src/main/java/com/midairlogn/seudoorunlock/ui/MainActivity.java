@@ -253,6 +253,12 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void handleNfcError(String message) {
+        if (NfcUnlockManager.MSG_TAG_NOT_A_DOOR_LOCK.equals(message)
+                && !METHOD_NFC.equals(selectedMethod)) {
+            showToast(R.string.not_a_door_tag, Toast.LENGTH_SHORT);
+            setBusy(false);
+            return;
+        }
         boolean signInRequired = isSignInRequiredMessage(message);
         if (signInRequired) {
             message = getString(R.string.session_expired_relogin_required);

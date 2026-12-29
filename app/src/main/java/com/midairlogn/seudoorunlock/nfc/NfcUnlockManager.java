@@ -80,6 +80,7 @@ public class NfcUnlockManager {
      * of the new event being swallowed by a busy gate.
      */
     private final AtomicInteger lastOpId = new AtomicInteger(0);
+    private final AtomicInteger tagWatchGeneration = new AtomicInteger(0);
     private volatile boolean readerModeEnabled = false;
     private final AtomicBoolean isProcessing = new AtomicBoolean(false);
 
@@ -232,9 +233,21 @@ public class NfcUnlockManager {
      */
     public void enableTagWatch(Activity activity, Runnable onTagDiscovered) {
         if (nfcAdapter == null || !nfcAdapter.isEnabled()) return;
+        final int generation = tagWatchGeneration.incrementAndGet();
         try {
-            nfcAdapter.enableReaderMode(activity, tag -> mainHandler.post(onTagDiscovered),
-                readerModeFlags(), readerModeOptions());
+            nfcAdapter.enableReaderMode(activity, tag -> {
+                if (generation != tagWatchGeneration.get()) return;
+                executor.execute(() -> {
+                    if (generation != tagWatchGeneration.get()) return;
+                    if (isDoorLockTag(tag)) {
+                        mainHandler.post(() -> {
+                            if (generation == tagWatchGeneration.get()) {
+                                onTagDiscovered.run();
+                            }
+                        });
+                    }
+                });
+            }, readerModeFlags(), readerModeOptions());
             readerModeEnabled = true;
         } catch (RuntimeException e) {
             readerModeEnabled = false;
@@ -243,6 +256,7 @@ public class NfcUnlockManager {
     }
 
     public void disableTagWatch(Activity activity) {
+        tagWatchGeneration.incrementAndGet();
         if (nfcAdapter == null) return;
         try {
             nfcAdapter.disableReaderMode(activity);
@@ -250,6 +264,23 @@ public class NfcUnlockManager {
             Log.w(TAG, "Failed to disarm the tag watch", e);
         } finally {
             readerModeEnabled = false;
+        }
+    }
+
+    private boolean isDoorLockTag(Tag tag) {
+        NfcA nfcA = NfcA.get(tag);
+        if (nfcA == null) return false;
+        try {
+            nfcA.connect();
+            nfcA.setTimeout(NfcOpenPolicy.INTENT_TIMEOUT_MS);
+            return readDeviceIdFromTag(nfcA) != 0;
+        } catch (Exception e) {
+            Log.d(TAG, "Ignoring non-door tag in tag watch: " + e.getMessage());
+            return false;
+        } finally {
+            try {
+                nfcA.close();
+            } catch (Exception ignored) {}
         }
     }
 
@@ -309,9 +340,16 @@ public class NfcUnlockManager {
         cancelRecoveryWaiter();
         isProcessing.set(true);
         final AtomicBoolean opFinished = new AtomicBoolean(false);
+        final AtomicBoolean opNotified = new AtomicBoolean(false);
 
-        notifyUnlockStarted(opId);
-        executor.execute(() -> runTagPipeline(tag, preParsedDeviceId, source, opId, opFinished));
+        // If the intent already carried a validated door-lock device_id, notify
+        // immediately so the UI switches to the NFC view without waiting for I/O.
+        // For reader-mode tags, defer notification until the tag is confirmed to
+        // be a door lock so unrelated NFC-A cards never flip tabs or cancel BLE.
+        if (preParsedDeviceId != 0 && opNotified.compareAndSet(false, true)) {
+            notifyUnlockStarted(opId);
+        }
+        executor.execute(() -> runTagPipeline(tag, preParsedDeviceId, source, opId, opFinished, opNotified));
         return true;
     }
 
@@ -334,9 +372,9 @@ public class NfcUnlockManager {
     }
 
     private void runTagPipeline(Tag tag, int preParsedDeviceId, NfcTagSource source,
-                                int opId, AtomicBoolean opFinished) {
+                                int opId, AtomicBoolean opFinished, AtomicBoolean opNotified) {
         try {
-            AttemptResult first = attemptOnTag(tag, preParsedDeviceId, source, opId, opFinished);
+            AttemptResult first = attemptOnTag(tag, preParsedDeviceId, source, opId, opFinished, opNotified);
             if (first.delivered) return;
             if (!isCurrent(opId)) return;
 
@@ -350,7 +388,8 @@ public class NfcUnlockManager {
                 return;
             }
             Log.d(TAG, "Tag re-reported on a clean channel, retrying");
-            AttemptResult second = attemptOnTag(recovered, first.deviceId, NfcTagSource.RECOVERY, opId, opFinished);
+            AttemptResult second = attemptOnTag(recovered, first.deviceId, NfcTagSource.RECOVERY,
+                opId, opFinished, opNotified);
             if (!second.delivered) {
                 deliverError(opId, opFinished, MSG_DOOR_NO_RESPONSE);
             }
@@ -362,7 +401,8 @@ public class NfcUnlockManager {
     }
 
     private AttemptResult attemptOnTag(Tag tag, int preParsedDeviceId, NfcTagSource source,
-                                       int opId, AtomicBoolean opFinished) throws NfcSupersedException {
+                                       int opId, AtomicBoolean opFinished, AtomicBoolean opNotified)
+            throws NfcSupersedException {
         NfcA nfcA = NfcA.get(tag);
         if (nfcA == null) {
             deliverError(opId, opFinished, "Not an NFC-A tag");
@@ -390,6 +430,10 @@ public class NfcUnlockManager {
             if (deviceId == 0) {
                 deliverError(opId, opFinished, MSG_TAG_NOT_A_DOOR_LOCK);
                 return new AttemptResult(true, 0);
+            }
+
+            if (opNotified.compareAndSet(false, true)) {
+                notifyUnlockStarted(opId);
             }
 
             int cachedDeviceId = cache.getDeviceId();
