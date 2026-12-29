@@ -65,6 +65,12 @@ public class MainActivity extends AppCompatActivity {
     private static final long STATUS_RESTORE_DELAY_MS = 10_000;
     private static final long ERROR_RESTORE_DELAY_MS = 6_000;
     private static final String STATE_AUTO_CLOSE_DEADLINE = "auto_close_deadline_uptime";
+    private static final String STATE_TRANSIENT_STATUS = "transient_status";
+    private static final String STATE_TRANSIENT_MESSAGE = "transient_message";
+    private static final String STATE_STATUS_RESTORE_DEADLINE = "status_restore_deadline_uptime";
+    private static final int TRANSIENT_NONE = 0;
+    private static final int TRANSIENT_SUCCESS = 1;
+    private static final int TRANSIENT_ERROR = 2;
 
     private static final int RESULT_NFC_SUCCESS = 1;
     private static final int RESULT_NFC_ERROR = 2;
@@ -320,6 +326,9 @@ public class MainActivity extends AppCompatActivity {
     private Runnable restoreRunnable;
     /** Delay of the currently scheduled return-to-ready, for interaction postponement. */
     private long pendingStatusRestoreDelay;
+    private long statusRestoreDeadlineUptime;
+    private int currentTransientStatus = TRANSIENT_NONE;
+    private String currentTransientMessage;
     private Runnable autoCloseRunnable;
     private long autoCloseDeadlineUptime;
 
@@ -350,6 +359,7 @@ public class MainActivity extends AppCompatActivity {
             handleNfcIntent(getIntent());
         }
         restoreAutoClose(savedInstanceState);
+        restoreTransientStatus(savedInstanceState);
         restoreBusyState(savedInstanceState);
     }
 
@@ -430,6 +440,7 @@ public class MainActivity extends AppCompatActivity {
         btnLogout.setOnClickListener(v -> new AlertDialog.Builder(this)
             .setMessage(R.string.logout_confirm)
             .setPositiveButton(R.string.yes, (d, w) -> {
+                pendingUnlockResult = null;
                 cache.clear();
                 if (nfcManager != null) nfcManager.onDestroy();
                 if (bleManager != null) bleManager.onDestroy();
@@ -570,6 +581,9 @@ public class MainActivity extends AppCompatActivity {
                     btnBleUnlock.setEnabled(true);
                 }
             } else {
+                if (!isNfc) {
+                    btnBleUnlock.setEnabled(true);
+                }
                 statusPulseView.setAccentColor(primaryColor);
                 statusPulseView.setMode(isNfc
                         ? StatusPulseView.Mode.NFC_READY
@@ -756,6 +770,8 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void showSuccessState() {
+        currentTransientStatus = TRANSIENT_SUCCESS;
+        currentTransientMessage = null;
         int successColor = ContextCompat.getColor(this, R.color.success);
         setStatusIcon(R.drawable.ic_check_circle, successColor);
         tvStatusTitle.setText(R.string.door_opened);
@@ -784,6 +800,8 @@ public class MainActivity extends AppCompatActivity {
 
     private void showErrorState(String message) {
         cancelAutoClose(false);
+        currentTransientStatus = TRANSIENT_ERROR;
+        currentTransientMessage = message;
         int errorColor = ContextCompat.getColor(this, R.color.error);
         setStatusIcon(R.drawable.ic_warning, errorColor);
         tvStatusTitle.setText(R.string.unlock_failed);
@@ -811,11 +829,15 @@ public class MainActivity extends AppCompatActivity {
             handler.removeCallbacks(restoreRunnable);
         }
         pendingStatusRestoreDelay = delayMs;
+        statusRestoreDeadlineUptime = SystemClock.uptimeMillis() + delayMs;
         // Self-clearing: once it has fired, touches no longer postpone anything and a
         // later schedule starts clean.
         restoreRunnable = () -> {
             restoreRunnable = null;
             pendingStatusRestoreDelay = 0;
+            statusRestoreDeadlineUptime = 0;
+            currentTransientStatus = TRANSIENT_NONE;
+            currentTransientMessage = null;
             updateStatusDisplay();
         };
         handler.postDelayed(restoreRunnable, delayMs);
@@ -827,6 +849,9 @@ public class MainActivity extends AppCompatActivity {
             restoreRunnable = null;
         }
         pendingStatusRestoreDelay = 0;
+        statusRestoreDeadlineUptime = 0;
+        currentTransientStatus = TRANSIENT_NONE;
+        currentTransientMessage = null;
     }
 
     private boolean scheduleAutoClose() {
@@ -859,6 +884,23 @@ public class MainActivity extends AppCompatActivity {
         handler.postDelayed(autoCloseRunnable, remaining);
         showToast(R.string.auto_close_countdown, Toast.LENGTH_LONG,
                 (int) Math.ceil(remaining / 1000.0));
+    }
+
+    private void restoreTransientStatus(Bundle savedInstanceState) {
+        if (savedInstanceState == null || autoCloseRunnable != null) return;
+        int status = savedInstanceState.getInt(STATE_TRANSIENT_STATUS, TRANSIENT_NONE);
+        if (status == TRANSIENT_NONE) return;
+        long deadline = savedInstanceState.getLong(STATE_STATUS_RESTORE_DEADLINE, 0);
+        long remaining = deadline - SystemClock.uptimeMillis();
+        if (remaining <= 0) return;
+
+        if (status == TRANSIENT_SUCCESS) {
+            showSuccessState();
+        } else if (status == TRANSIENT_ERROR) {
+            String message = savedInstanceState.getString(STATE_TRANSIENT_MESSAGE, "");
+            showErrorState(message);
+        }
+        scheduleStatusRestore(remaining);
     }
 
     private void restoreBusyState(Bundle savedInstanceState) {
@@ -918,6 +960,13 @@ public class MainActivity extends AppCompatActivity {
         if (autoCloseRunnable != null) {
             outState.putLong(STATE_AUTO_CLOSE_DEADLINE, autoCloseDeadlineUptime);
         }
+        if (restoreRunnable != null && currentTransientStatus != TRANSIENT_NONE) {
+            outState.putInt(STATE_TRANSIENT_STATUS, currentTransientStatus);
+            outState.putLong(STATE_STATUS_RESTORE_DEADLINE, statusRestoreDeadlineUptime);
+            if (currentTransientMessage != null) {
+                outState.putString(STATE_TRANSIENT_MESSAGE, currentTransientMessage);
+            }
+        }
     }
 
     @Override
@@ -963,7 +1012,7 @@ public class MainActivity extends AppCompatActivity {
         super.onResume();
         isResumed = true;
         getNfcManager().attachReaderHost(this);
-        if (cache.hasSession()) {
+        if (cache.hasSessionFast()) {
             if (nfcTabRequested) {
                 // A tag tapped on the settings screen: bring the NFC view forward before
                 // arming the reader, so the view is right even if the tag has left the field.
@@ -983,7 +1032,7 @@ public class MainActivity extends AppCompatActivity {
                 beginNfcUnlock();
             }
             enableNfcReaderModeIfIdle();
-            if (autoCloseRunnable == null && !isBusy
+            if (autoCloseRunnable == null && restoreRunnable == null && !isBusy
                     && !getNfcManager().isProcessing() && !getBleManager().isProcessing()) {
                 updateStatusDisplay();
             }
@@ -1077,6 +1126,7 @@ public class MainActivity extends AppCompatActivity {
         // A tag tap takes the screen over: drop an in-flight BLE attempt so its late
         // failure cannot replace the NFC outcome (the error state cancels auto-close).
         getBleManager().cancel();
+        btnBleUnlock.setEnabled(true);
         // A pending return-to-ready from a previous result must not overwrite this attempt.
         cancelStatusRestore();
         // After the tab switch: its listener refreshes the status text. The credential
@@ -1277,6 +1327,7 @@ public class MainActivity extends AppCompatActivity {
         // really finishing (logout/auto-close/back), not on config changes,
         // so in-flight unlocks survive rotation.
         if (isFinishing()) {
+            pendingUnlockResult = null;
             if (nfcManager != null) nfcManager.onDestroy();
             if (bleManager != null) bleManager.onDestroy();
         } else {
