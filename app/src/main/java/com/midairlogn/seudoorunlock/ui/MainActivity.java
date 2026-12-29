@@ -160,6 +160,7 @@ public class MainActivity extends AppCompatActivity {
     private static final long NFC_STATE_DEBOUNCE_MS = 500;
     private boolean isResumed = false;
     private boolean isBusy = false;
+    private boolean nfcUnlockStartedInUi = false;
     private boolean reloginPromptShowing = false;
 
     private final NfcUnlockManager.NfcCallback nfcCallback = new NfcUnlockManager.NfcCallback() {
@@ -232,6 +233,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void handleNfcSuccess(DoorResponse response, boolean credentialRefreshed) {
+        nfcUnlockStartedInUi = false;
         if (response != null) {
             showSuccessState();
             boolean autoClosing = scheduleAutoClose();
@@ -253,27 +255,31 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void handleNfcError(String message) {
-        if (!METHOD_NFC.equals(selectedMethod)) {
-            if (NfcUnlockManager.MSG_TAG_NOT_A_DOOR_LOCK.equals(message)) {
-                showToast(R.string.not_a_door_tag, Toast.LENGTH_SHORT);
-                setBusy(false);
-                return;
-            }
-            if (NfcUnlockManager.MSG_DOOR_NO_RESPONSE.equals(message)) {
-                showToast(R.string.nfc_no_response_retap, Toast.LENGTH_SHORT);
-                setBusy(false);
-                return;
-            }
+        boolean unlockStarted = nfcUnlockStartedInUi;
+        nfcUnlockStartedInUi = false;
+        // Non-door tags are rejected before any unlock begins; never flash "Unlock failed"
+        // when the user only tapped an unrelated card.
+        if (NfcUnlockManager.MSG_TAG_NOT_A_DOOR_LOCK.equals(message)) {
+            showToast(R.string.not_a_door_tag, Toast.LENGTH_SHORT);
+            setBusy(false);
+            return;
+        }
+        if (NfcUnlockManager.MSG_NOT_NFC_A.equals(message)) {
+            showToast(R.string.nfc_not_nfca_tag, Toast.LENGTH_SHORT);
+            setBusy(false);
+            return;
+        }
+        if (NfcUnlockManager.MSG_DOOR_NO_RESPONSE.equals(message)
+                && (!unlockStarted || !METHOD_NFC.equals(selectedMethod))) {
+            showToast(R.string.nfc_no_response_retap, Toast.LENGTH_SHORT);
+            setBusy(false);
+            return;
         }
         boolean signInRequired = isSignInRequiredMessage(message);
         if (signInRequired) {
             message = getString(R.string.session_expired_relogin_required);
         } else if (NfcUnlockManager.MSG_DOOR_NO_RESPONSE.equals(message)) {
             message = getString(R.string.nfc_no_response_retap);
-        } else if (NfcUnlockManager.MSG_TAG_NOT_A_DOOR_LOCK.equals(message)) {
-            message = getString(R.string.not_a_door_tag);
-        } else if (NfcUnlockManager.MSG_NOT_NFC_A.equals(message)) {
-            message = getString(R.string.nfc_not_nfca_tag);
         } else if (NfcUnlockManager.MSG_NO_CREDENTIALS.equals(message)) {
             message = getString(R.string.err_credential_unavailable);
         } else if (NfcUnlockManager.MSG_CMD_BUILD_FAILED.equals(message)) {
@@ -1147,6 +1153,7 @@ public class MainActivity extends AppCompatActivity {
 
     /** Brings the NFC view forward (whatever tab is selected) and shows the in-progress state. */
     private void beginNfcUnlock() {
+        nfcUnlockStartedInUi = true;
         if (!METHOD_NFC.equals(selectedMethod)) {
             selectedMethod = METHOD_NFC;
             updateTabSelection();
