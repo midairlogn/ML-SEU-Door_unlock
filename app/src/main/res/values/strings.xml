@@ -27,6 +27,7 @@
     <string name="network_error">Network error. Please try again.</string>
     <string name="nfc_no_response_retap">Door did not respond. Lift the phone and tap the lock again.</string>
     <string name="not_a_door_tag">Not a door lock tag</string>
+    <string name="nfc_tag_unreadable">Tag not recognized. Hold steady if tapping a door lock.</string>
     <string name="nfc_not_nfca_tag">Not an NFC-A tag</string>
     <string name="nfc_command_build_failed">Failed to build NFC command</string>
     <string name="nfc_tag_device_mismatch">This tag does not match your cached door lock</string>

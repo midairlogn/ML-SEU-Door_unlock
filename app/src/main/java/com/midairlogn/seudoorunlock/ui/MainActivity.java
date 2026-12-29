@@ -264,6 +264,11 @@ public class MainActivity extends AppCompatActivity {
             setBusy(false);
             return;
         }
+        if (NfcUnlockManager.MSG_TAG_UNREADABLE.equals(message)) {
+            showToast(R.string.nfc_tag_unreadable, Toast.LENGTH_SHORT);
+            setBusy(false);
+            return;
+        }
         if (NfcUnlockManager.MSG_NOT_NFC_A.equals(message)) {
             showToast(R.string.nfc_not_nfca_tag, Toast.LENGTH_SHORT);
             setBusy(false);

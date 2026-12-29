@@ -50,6 +50,12 @@ public class NfcUnlockManager {
      */
     public static final String MSG_TAG_NOT_A_DOOR_LOCK = "zl_msg_tag_not_a_door_lock";
 
+    /**
+     * Delivered when a tag could not be read well enough to confirm whether it is a
+     * door lock (e.g. an unrelated card rejecting page reads, or a brief tap).
+     */
+    public static final String MSG_TAG_UNREADABLE = "zl_msg_tag_unreadable";
+
     public static final String MSG_NOT_NFC_A = "zl_msg_not_nfc_a";
     public static final String MSG_NO_CREDENTIALS = "zl_msg_no_credentials";
     public static final String MSG_CMD_BUILD_FAILED = "zl_msg_cmd_build_failed";
@@ -401,14 +407,16 @@ public class NfcUnlockManager {
             // retry on without the user lifting the phone.
             Tag recovered = awaitRecoveredTag(opId);
             if (recovered == null) {
-                deliverError(opId, opFinished, MSG_DOOR_NO_RESPONSE);
+                deliverError(opId, opFinished,
+                    first.deviceId != 0 ? MSG_DOOR_NO_RESPONSE : MSG_TAG_UNREADABLE);
                 return;
             }
             Log.d(TAG, "Tag re-reported on a clean channel, retrying");
             AttemptResult second = attemptOnTag(recovered, first.deviceId, NfcTagSource.RECOVERY,
                 opId, opFinished, opNotified);
             if (!second.delivered) {
-                deliverError(opId, opFinished, MSG_DOOR_NO_RESPONSE);
+                deliverError(opId, opFinished,
+                    second.deviceId != 0 ? MSG_DOOR_NO_RESPONSE : MSG_TAG_UNREADABLE);
             }
         } catch (NfcSupersedException e) {
             Log.d(TAG, "NFC attempt superseded by a newer tag event, giving up");
