@@ -263,6 +263,10 @@ public class NfcUnlockManager {
         try {
             nfcAdapter.enableReaderMode(activity, tag -> {
                 if (generation != tagWatchGeneration.get()) return;
+                if (NfcOpenPolicy.isInPostSuccessCooldown(lastSuccessUptimeMs, SystemClock.uptimeMillis())) {
+                    Log.d(TAG, "Ignoring tag watch event during post-success cooldown");
+                    return;
+                }
                 executor.execute(() -> {
                     if (generation != tagWatchGeneration.get()) return;
                     if (isDoorLockTag(tag)) {

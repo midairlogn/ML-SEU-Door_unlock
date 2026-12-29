@@ -424,6 +424,9 @@ public class MainActivity extends AppCompatActivity {
             handleNfcIntent(getIntent());
         }
         restoreAutoClose(savedInstanceState);
+        if (isFinishing()) {
+            return;
+        }
         restoreTransientStatus(savedInstanceState);
         restoreBusyState(savedInstanceState);
     }
