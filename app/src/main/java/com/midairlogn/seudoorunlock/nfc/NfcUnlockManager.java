@@ -94,7 +94,7 @@ public class NfcUnlockManager {
      */
     private final AtomicInteger lastOpId = new AtomicInteger(0);
     private final AtomicInteger tagWatchGeneration = new AtomicInteger(0);
-    private volatile boolean readerModeEnabled = false;
+    private volatile WeakReference<Activity> readerModeActivityRef;
     private final AtomicBoolean isProcessing = new AtomicBoolean(false);
     private final AtomicBoolean activeUnlockStarted = new AtomicBoolean(false);
     private volatile long lastSuccessUptimeMs = 0L;
@@ -209,14 +209,15 @@ public class NfcUnlockManager {
     }
 
     public void disableReaderMode(Activity activity) {
-        if (nfcAdapter != null && readerModeEnabled) {
+        Activity armed = readerModeActivityRef != null ? readerModeActivityRef.get() : null;
+        if (nfcAdapter != null && armed == activity) {
             try {
                 nfcAdapter.disableReaderMode(activity);
                 Log.d(TAG, "Reader mode disabled");
             } catch (RuntimeException e) {
                 Log.w(TAG, "Failed to disable reader mode", e);
             } finally {
-                readerModeEnabled = false;
+                readerModeActivityRef = null;
             }
         }
     }
@@ -278,9 +279,10 @@ public class NfcUnlockManager {
                     }
                 });
             }, readerModeFlags(), readerModeOptions());
-            readerModeEnabled = true;
+            readerModeActivityRef = new WeakReference<>(activity);
         } catch (RuntimeException e) {
-            readerModeEnabled = false;
+            Activity armed = readerModeActivityRef != null ? readerModeActivityRef.get() : null;
+            if (armed == activity) readerModeActivityRef = null;
             Log.w(TAG, "Failed to arm the tag watch", e);
         }
     }
@@ -293,7 +295,8 @@ public class NfcUnlockManager {
         } catch (RuntimeException e) {
             Log.w(TAG, "Failed to disarm the tag watch", e);
         } finally {
-            readerModeEnabled = false;
+            Activity armed = readerModeActivityRef != null ? readerModeActivityRef.get() : null;
+            if (armed == activity) readerModeActivityRef = null;
         }
     }
 
@@ -318,10 +321,11 @@ public class NfcUnlockManager {
         try {
             nfcAdapter.enableReaderMode(activity, this::onReaderModeTagDiscovered,
                 readerModeFlags(), readerModeOptions());
-            readerModeEnabled = true;
+            readerModeActivityRef = new WeakReference<>(activity);
             Log.d(TAG, "Reader mode enabled");
         } catch (RuntimeException e) {
-            readerModeEnabled = false;
+            Activity armed = readerModeActivityRef != null ? readerModeActivityRef.get() : null;
+            if (armed == activity) readerModeActivityRef = null;
             Log.w(TAG, "Failed to enable reader mode", e);
         }
     }
