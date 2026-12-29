@@ -42,6 +42,10 @@ public class LoginActivity extends AppCompatActivity {
     private AuthApi authApi;
     private CredentialCache cache;
     private final ExecutorService oauthExecutor = Executors.newSingleThreadExecutor();
+    private final ClickDebounce settingsDebounce = new ClickDebounce();
+    private final ClickDebounce alipayDebounce = new ClickDebounce();
+    private final ClickDebounce phoneLoginDebounce = new ClickDebounce();
+    private boolean openidDialogShowing = false;
 
     private AuthApi getAuthApi() {
         if (authApi == null) {
@@ -71,9 +75,20 @@ public class LoginActivity extends AppCompatActivity {
     }
 
     private void setupListeners() {
-        btnAlipay.setOnClickListener(v -> startAlipayLogin());
-        btnPhoneLogin.setOnClickListener(v -> showPhoneLoginSheet());
-        btnSettings.setOnClickListener(v -> startActivity(new Intent(this, SettingsActivity.class)));
+        btnAlipay.setOnClickListener(v -> {
+            if (!alipayDebounce.allow() || !btnAlipay.isEnabled()) return;
+            startAlipayLogin();
+        });
+        btnPhoneLogin.setOnClickListener(v -> {
+            if (!phoneLoginDebounce.allow()) return;
+            showPhoneLoginSheet();
+        });
+        btnSettings.setOnClickListener(v -> {
+            if (!settingsDebounce.allow()) return;
+            Intent intent = new Intent(this, SettingsActivity.class);
+            intent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            startActivity(intent);
+        });
     }
 
     private void startAlipayLogin() {
@@ -141,16 +156,20 @@ public class LoginActivity extends AppCompatActivity {
     }
 
     private void showOpenidUnmatchedDialog(String message) {
-        if (isFinishing() || isDestroyed()) return;
+        if (isFinishing() || isDestroyed() || openidDialogShowing) return;
+        openidDialogShowing = true;
         new androidx.appcompat.app.AlertDialog.Builder(this)
             .setTitle(R.string.alipay_openid_unmatched_title)
             .setMessage(getString(R.string.alipay_openid_unmatched_message, message))
             .setPositiveButton(R.string.btn_phone_password_login, (dialog, which) -> showPhoneLoginSheet())
             .setNegativeButton(R.string.btn_cancel, null)
+            .setOnDismissListener(d -> openidDialogShowing = false)
             .show();
     }
 
     private void showPhoneLoginSheet() {
+        if (isFinishing() || isDestroyed()) return;
+        if (getSupportFragmentManager().findFragmentByTag("phone_login") != null) return;
         PhoneLoginBottomSheet sheet = new PhoneLoginBottomSheet();
         sheet.show(getSupportFragmentManager(), "phone_login");
     }

@@ -16,6 +16,7 @@ import androidx.core.view.WindowCompat;
 
 import com.google.android.material.appbar.MaterialToolbar;
 import com.midairlogn.seudoorunlock.nfc.NfcUnlockManager;
+import com.midairlogn.seudoorunlock.ui.ClickDebounce;
 import com.midairlogn.seudoorunlock.ui.MainActivity;
 
 public class SettingsActivity extends AppCompatActivity {
@@ -37,6 +38,7 @@ public class SettingsActivity extends AppCompatActivity {
     private RadioGroup rgTheme;
     private MaterialSwitch swAutoClose;
     private NfcUnlockManager nfcManager;
+    private final ClickDebounce navDebounce = new ClickDebounce();
 
     private NfcUnlockManager getNfcManager() {
         if (nfcManager == null) {
@@ -54,7 +56,10 @@ public class SettingsActivity extends AppCompatActivity {
         setContentView(R.layout.activity_settings);
 
         MaterialToolbar toolbar = findViewById(R.id.toolbar);
-        toolbar.setNavigationOnClickListener(v -> finish());
+        toolbar.setNavigationOnClickListener(v -> {
+            if (!navDebounce.allow() || isFinishing()) return;
+            finish();
+        });
 
         rgLanguage = findViewById(R.id.rgLanguage);
         rgTheme = findViewById(R.id.rgTheme);

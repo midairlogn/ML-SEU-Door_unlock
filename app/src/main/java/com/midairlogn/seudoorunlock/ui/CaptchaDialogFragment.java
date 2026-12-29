@@ -33,6 +33,8 @@ public class CaptchaDialogFragment extends DialogFragment {
     private TextInputEditText etCaptcha;
     private MaterialButton btnRefresh;
     private boolean submitting;
+    private final ClickDebounce refreshDebounce = new ClickDebounce();
+    private final ClickDebounce submitDebounce = new ClickDebounce();
 
     public static CaptchaDialogFragment newInstance(String phone) {
         CaptchaDialogFragment fragment = new CaptchaDialogFragment();
@@ -59,7 +61,10 @@ public class CaptchaDialogFragment extends DialogFragment {
         etCaptcha = view.findViewById(R.id.etCaptcha);
         btnRefresh = view.findViewById(R.id.btnRefreshCaptcha);
 
-        btnRefresh.setOnClickListener(v -> loadCaptcha());
+        btnRefresh.setOnClickListener(v -> {
+            if (!refreshDebounce.allow() || submitting) return;
+            loadCaptcha();
+        });
 
         loadCaptcha();
 
@@ -71,6 +76,7 @@ public class CaptchaDialogFragment extends DialogFragment {
             .create();
 
         dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+                if (!submitDebounce.allow() || submitting) return;
                 String captcha = etCaptcha.getText() != null ? etCaptcha.getText().toString().trim() : "";
                 if (captcha.length() != 4) {
                     Toast.makeText(getContext(), R.string.error_captcha, Toast.LENGTH_SHORT).show();

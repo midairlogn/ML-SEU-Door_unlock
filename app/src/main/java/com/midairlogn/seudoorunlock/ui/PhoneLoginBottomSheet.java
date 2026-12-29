@@ -38,6 +38,7 @@ public class PhoneLoginBottomSheet extends BottomSheetDialogFragment {
     private static final String KEY_REMEMBER = "remember_me";
     private static final String KEY_PHONE = "saved_phone";
     private static final String KEY_PASSWORD = "saved_password";
+    private final ClickDebounce loginDebounce = new ClickDebounce();
 
     @Nullable
     @Override
@@ -115,6 +116,7 @@ public class PhoneLoginBottomSheet extends BottomSheetDialogFragment {
         });
 
         btnLogin.setOnClickListener(v -> {
+            if (!loginDebounce.allow()) return;
             String phone = etPhone.getText() != null ? etPhone.getText().toString().trim() : "";
             String password = etPassword.getText() != null ? etPassword.getText().toString().trim() : "";
 
@@ -169,6 +171,8 @@ public class PhoneLoginBottomSheet extends BottomSheetDialogFragment {
     }
 
     private void showCaptchaDialog(String phone) {
+        if (!isAdded()) return;
+        if (getParentFragmentManager().findFragmentByTag("captcha") != null) return;
         CaptchaDialogFragment dialog = CaptchaDialogFragment.newInstance(phone);
         dialog.show(getParentFragmentManager(), "captcha");
     }
