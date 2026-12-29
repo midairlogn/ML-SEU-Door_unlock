@@ -125,11 +125,13 @@ public class LoginActivity extends AppCompatActivity {
     }
 
     private void onAlipayAuthCode(AuthApi api, Context appContext, String authCode) {
+        if (isFinishing() || isDestroyed()) return;
         Toast.makeText(appContext, "Completing login...", Toast.LENGTH_SHORT).show();
 
         api.oauthLogin(authCode, new AuthApi.AlipayCallback() {
             @Override
             public void onSuccess(LoginResponse response) {
+                if (isFinishing() || isDestroyed()) return;
                 setLoading(false);
                 Toast.makeText(appContext, "Login successful", Toast.LENGTH_SHORT).show();
                 syncDoorLockAndNavigate();
@@ -137,6 +139,7 @@ public class LoginActivity extends AppCompatActivity {
 
             @Override
             public void onError(String message) {
+                if (isFinishing() || isDestroyed()) return;
                 setLoading(false);
                 Toast.makeText(appContext, message, Toast.LENGTH_LONG).show();
             }
@@ -191,6 +194,7 @@ public class LoginActivity extends AppCompatActivity {
     }
 
     private void navigateToMain() {
+        if (isFinishing() || isDestroyed()) return;
         Log.d(TAG, "navigateToMain called");
         Intent intent = new Intent(this, com.midairlogn.seudoorunlock.ui.MainActivity.class);
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);

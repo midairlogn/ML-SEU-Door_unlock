@@ -184,7 +184,9 @@ public class AuthApi {
     }
 
     private String fetchLoginCaptchaSvgOnce(String phone) throws Exception {
-        HttpUrl.Builder urlBuilder = HttpUrl.parse(api.getAuthBaseUrl() + "/webapi/users/get_login_code")
+        HttpUrl httpUrl = HttpUrl.parse(api.getAuthBaseUrl() + "/webapi/users/get_login_code");
+        if (httpUrl == null) throw new Exception("Invalid Auth URL");
+        HttpUrl.Builder urlBuilder = httpUrl
             .newBuilder()
             .addQueryParameter("phone", phone);
 
@@ -215,7 +217,9 @@ public class AuthApi {
     }
 
     public String fetchAlipayAuthInfo() throws Exception {
-        HttpUrl.Builder urlBuilder = HttpUrl.parse(api.getAuthBaseUrl() + "/webapi/oauth/alipay/auth_info")
+        HttpUrl httpUrl = HttpUrl.parse(api.getAuthBaseUrl() + "/webapi/oauth/alipay/auth_info");
+        if (httpUrl == null) throw new Exception("Invalid Auth URL");
+        HttpUrl.Builder urlBuilder = httpUrl
             .newBuilder();
 
         String responseJson = api.executeAuthRequest(urlBuilder);
@@ -275,7 +279,9 @@ public class AuthApi {
                 String b64Sys = ApiClient.base64UrlEncode(systemInfoJson);
                 String b64Auth = ApiClient.base64UrlEncode(authInfoJson);
 
-                HttpUrl.Builder urlBuilder = HttpUrl.parse(api.getAuthBaseUrl() + "/webapi/oauth/login")
+                HttpUrl httpUrl = HttpUrl.parse(api.getAuthBaseUrl() + "/webapi/oauth/login");
+                if (httpUrl == null) { mainHandler.post(() -> callback.onError("Invalid Auth URL")); return; }
+                HttpUrl.Builder urlBuilder = httpUrl
                     .newBuilder()
                     .addQueryParameter("base64_systemInfo", b64Sys)
                     .addQueryParameter("base64_authInfo", b64Auth)
@@ -323,7 +329,7 @@ public class AuthApi {
                 // OAuth account matches the cached phone number.
                 String cachedPhone = cache.getPhone();
                 String cachedPassword = cache.getPassword();
-                String savedPassword = phone.equals(cachedPhone) ? cachedPassword : "";
+                String savedPassword = !phone.isEmpty() && phone.equals(cachedPhone) ? cachedPassword : "";
                 cache.saveSession(
                     phone, savedPassword,
                     loginResponse.userInfo.id,

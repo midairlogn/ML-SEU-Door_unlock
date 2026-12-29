@@ -45,7 +45,6 @@ import androidx.core.view.WindowCompat;
 import com.midairlogn.seudoorunlock.R;
 import com.midairlogn.seudoorunlock.SettingsActivity;
 import com.midairlogn.seudoorunlock.UnlockManagerHolder;
-import com.midairlogn.seudoorunlock.api.AuthApi;
 import com.midairlogn.seudoorunlock.api.CredentialApi;
 import com.midairlogn.seudoorunlock.api.CredentialRefreshPolicy;
 import com.midairlogn.seudoorunlock.ble.BleUnlockManager;
@@ -122,7 +121,6 @@ public class MainActivity extends AppCompatActivity {
     private NfcUnlockManager nfcManager;
     private BleUnlockManager bleManager;
     private CredentialApi credentialApi;
-    private AuthApi authApi;
     private SharedPreferences prefs;
     private String selectedMethod;
 
@@ -145,13 +143,6 @@ public class MainActivity extends AppCompatActivity {
             credentialApi = new CredentialApi(cache);
         }
         return credentialApi;
-    }
-
-    private AuthApi getAuthApi() {
-        if (authApi == null) {
-            authApi = new AuthApi(cache);
-        }
-        return authApi;
     }
 
     // NFC state
@@ -531,6 +522,7 @@ public class MainActivity extends AppCompatActivity {
                 .setMessage(R.string.logout_confirm)
                 .setPositiveButton(R.string.yes, (d, w) -> {
                     pendingUnlockResult = null;
+                    prefs.edit().remove(PREF_LAST_AUTO_REFRESH).apply();
                     cache.clear();
                     if (nfcManager != null) nfcManager.onDestroy();
                     if (bleManager != null) bleManager.onDestroy();
@@ -905,6 +897,10 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void showSuccessState() {
+        showSuccessState(true);
+    }
+
+    private void showSuccessState(boolean animate) {
         currentTransientStatus = TRANSIENT_SUCCESS;
         currentTransientMessage = null;
         int successColor = ContextCompat.getColor(this, R.color.success);
@@ -914,17 +910,21 @@ public class MainActivity extends AppCompatActivity {
         stopBreathingAnimation();
 
         animateOrbColor(ContextCompat.getColor(this, R.color.success_container));
-        statusPulseView.setAccentColor(successColor);
-        statusPulseView.setMode(StatusPulseView.Mode.SUCCESS);
+        if (animate) {
+            statusPulseView.setAccentColor(successColor);
+            statusPulseView.setMode(StatusPulseView.Mode.SUCCESS);
 
-        statusIconContainer.setScaleX(0.84f);
-        statusIconContainer.setScaleY(0.84f);
-        statusIconContainer.animate()
-            .scaleX(1.0f)
-            .scaleY(1.0f)
-            .setDuration(420)
-            .setInterpolator(new OvershootInterpolator(1.6f))
-            .start();
+            statusIconContainer.setScaleX(0.84f);
+            statusIconContainer.setScaleY(0.84f);
+            statusIconContainer.animate()
+                .scaleX(1.0f)
+                .scaleY(1.0f)
+                .setDuration(420)
+                .setInterpolator(new OvershootInterpolator(1.6f))
+                .start();
+        } else {
+            statusPulseView.setMode(StatusPulseView.Mode.IDLE);
+        }
 
         // Refresh the credential info (a previous error left its reason here), then
         // return to the ready display after a pause (the door auto-locks; with
@@ -934,6 +934,10 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void showErrorState(String message) {
+        showErrorState(message, true);
+    }
+
+    private void showErrorState(String message, boolean animate) {
         cancelAutoClose(false);
         currentTransientStatus = TRANSIENT_ERROR;
         currentTransientMessage = message;
@@ -947,13 +951,17 @@ public class MainActivity extends AppCompatActivity {
         stopBreathingAnimation();
 
         animateOrbColor(ContextCompat.getColor(this, R.color.error_container));
-        statusPulseView.setAccentColor(errorColor);
-        statusPulseView.setMode(StatusPulseView.Mode.ERROR);
+        if (animate) {
+            statusPulseView.setAccentColor(errorColor);
+            statusPulseView.setMode(StatusPulseView.Mode.ERROR);
 
-        ObjectAnimator shake = ObjectAnimator.ofFloat(statusIconContainer, "translationX", 0, 14, -14, 9, -9, 4, -4, 0);
-        shake.setDuration(480);
-        shake.setInterpolator(new DecelerateInterpolator());
-        shake.start();
+            ObjectAnimator shake = ObjectAnimator.ofFloat(statusIconContainer, "translationX", 0, 14, -14, 9, -9, 4, -4, 0);
+            shake.setDuration(480);
+            shake.setInterpolator(new DecelerateInterpolator());
+            shake.start();
+        } else {
+            statusPulseView.setMode(StatusPulseView.Mode.IDLE);
+        }
 
         scheduleStatusRestore(ERROR_RESTORE_DELAY_MS);
     }
@@ -1031,11 +1039,11 @@ public class MainActivity extends AppCompatActivity {
 
         long fullDelay;
         if (status == TRANSIENT_SUCCESS) {
-            showSuccessState();
+            showSuccessState(false);
             fullDelay = STATUS_RESTORE_DELAY_MS;
         } else if (status == TRANSIENT_ERROR) {
             String message = savedInstanceState.getString(STATE_TRANSIENT_MESSAGE, "");
-            showErrorState(message);
+            showErrorState(message, false);
             fullDelay = ERROR_RESTORE_DELAY_MS;
         } else {
             return;
@@ -1325,58 +1333,12 @@ public class MainActivity extends AppCompatActivity {
                     return;
                 }
 
-                Log.w(TAG, "Session secret rejected after retry, trying full re-login");
-                String phone = cache.getPhone();
-                String password = cache.getPassword();
-                if (phone.isEmpty() || password.isEmpty()) {
-                    Log.w(TAG, "No stored credentials for fallback re-login");
-                    runOnUiThread(() -> {
-                        isRefreshing = false;
-                        promptReLogin();
-                    });
-                    return;
-                }
-                getAuthApi().autoReLogin(cache, new AuthApi.AuthCallback() {
-                    @Override
-                    public void onSuccess(com.midairlogn.seudoorunlock.model.LoginResponse response) {
-                        Log.d(TAG, "Re-login succeeded, re-syncing credentials");
-                        getCredentialApi().syncDoorLockInfo(new CredentialApi.SyncCallback() {
-                            @Override
-                            public void onSuccess(DoorLockInfo info) {
-                                runOnUiThread(() -> {
-                                    isRefreshing = false;
-                                    if (isFinishing() || isDestroyed()) return;
-                                    updateDetailInfo();
-                                });
-                            }
-                            @Override
-                            public void onError(String msg) {
-                                Log.e(TAG, "Credential sync after re-login failed: " + msg);
-                                runOnUiThread(() -> {
-                                    isRefreshing = false;
-                                    promptReLogin();
-                                });
-                            }
-                        });
-                    }
-
-                    @Override
-                    public void onCaptchaRequired() {
-                        Log.w(TAG, "Captcha required during re-login fallback");
-                        runOnUiThread(() -> {
-                            isRefreshing = false;
-                            promptReLogin();
-                        });
-                    }
-
-                    @Override
-                    public void onError(String msg) {
-                        Log.e(TAG, "Fallback re-login failed: " + msg);
-                        runOnUiThread(() -> {
-                            isRefreshing = false;
-                            promptReLogin();
-                        });
-                    }
+                // CredentialApi.syncDoorLockInfo() already attempted a silent re-login once
+                // before returning api_sign_error; avoid a duplicate login request here.
+                Log.w(TAG, "Session secret rejected after silent re-login retry, prompting re-login");
+                runOnUiThread(() -> {
+                    isRefreshing = false;
+                    promptReLogin();
                 });
             }
         });
@@ -1408,6 +1370,7 @@ public class MainActivity extends AppCompatActivity {
             .setTitle(R.string.session_expired_relogin_required)
             .setMessage(R.string.session_expired_relogin_detail)
             .setPositiveButton(R.string.btn_login, (dialog, which) -> {
+                prefs.edit().remove(PREF_LAST_AUTO_REFRESH).apply();
                 cache.clear();
                 navigateToLogin();
             })
