@@ -88,6 +88,11 @@ public class CredentialCache {
     public void saveDoorLock(int deviceId, String bleMac, String credentialHex, int credentialId,
                              int projectId, int appId) {
         saveDoorLock(deviceId, bleMac, credentialHex, credentialId);
+        saveProjectIds(projectId, appId);
+    }
+
+    /** Updates only project/app ids without touching session credentials or user id. */
+    public void saveProjectIds(int projectId, int appId) {
         if (projectId > 0) securePrefs.putString(KEY_PROJECT_ID, String.valueOf(projectId));
         if (appId > 0) securePrefs.putString(KEY_APP_ID, String.valueOf(appId));
     }

@@ -244,11 +244,12 @@ public class CredentialApi {
 
     private CredentialRecord fetchStaffCredentialRecord(String serverUrl, int projectId, int appId)
             throws Exception {
-        return fetchStaffCredentialRecord(serverUrl, projectId, appId, false);
+        return fetchStaffCredentialRecord(serverUrl, projectId, appId, false, "");
     }
 
     private CredentialRecord fetchStaffCredentialRecord(String serverUrl, int projectId, int appId,
-                                                         boolean fastCallTimeout)
+                                                         boolean fastCallTimeout,
+                                                         String preferredDeviceId)
             throws Exception {
         try {
             HttpUrl credUrl = HttpUrl.parse(serverUrl + "/webapi/v1/staff/credentials");
@@ -259,7 +260,7 @@ public class CredentialApi {
                 .addQueryParameter("identitycode", cache.getIdentityCode());
 
             return parseCredentialRecord(
-                executeBusinessGetData(credBuilder, projectId, appId, fastCallTimeout), "");
+                executeBusinessGetData(credBuilder, projectId, appId, fastCallTimeout), preferredDeviceId);
         } catch (Exception e) {
             if (isApiSignError(e)) throw e;
             Log.w(TAG, "Failed to fetch staff credentials", e);
@@ -416,17 +417,18 @@ public class CredentialApi {
         }
 
         CredentialRecord record;
+        String preferredDeviceId = deviceId > 0 ? String.valueOf(deviceId) : "";
         try {
             // The device-scoped endpoint is authoritative for this lock; the unscoped
             // lookups are fallbacks for deployments that only answer there.
             record = deviceId > 0
-                ? fetchDoorLockCredentialRecord(serverUrl, String.valueOf(deviceId), projectId, appId, true)
+                ? fetchDoorLockCredentialRecord(serverUrl, preferredDeviceId, projectId, appId, true)
                 : CredentialRecord.EMPTY;
             if (normalizeCredentialHex(record.credential) == null) {
-                record = fetchStaffCredentialRecord(serverUrl, projectId, appId, true);
+                record = fetchStaffCredentialRecord(serverUrl, projectId, appId, true, preferredDeviceId);
             }
             if (normalizeCredentialHex(record.credential) == null) {
-                record = fetchAccommodationRecord(serverUrl, projectId, appId, true);
+                record = fetchAccommodationRecord(serverUrl, projectId, appId, true, preferredDeviceId);
             }
         } catch (Exception e) {
             if (isApiSignError(e)) {
@@ -448,26 +450,33 @@ public class CredentialApi {
             throw new CredentialRefreshException("Signed-in account changed");
         }
 
-        int credentialId = record.credentialId != 0 ? record.credentialId : cache.getCredentialId();
-        String bleMac = !record.bleMac.isEmpty() ? record.bleMac : cache.getBleMac();
         int resolvedDeviceId = deviceId;
         if (!record.deviceId.isEmpty()) {
             try {
                 int parsed = Integer.parseInt(record.deviceId);
-                // Adopt the record's binding only when it matches this lock or the
-                // cache has none — a different device's row must never rebind here.
-                if (parsed > 0 && (parsed == deviceId || deviceId <= 0)) {
-                    resolvedDeviceId = parsed;
+                if (parsed > 0) {
+                    if (deviceId > 0 && parsed != deviceId) {
+                        // Never overwrite the cached lock's credential/MAC/id with a
+                        // different lock's row from an unscoped fallback endpoint.
+                        throw new CredentialRefreshException(
+                            "Server returned credential for a different door lock");
+                    }
+                    if (deviceId <= 0) {
+                        resolvedDeviceId = parsed;
+                    }
                 }
             } catch (NumberFormatException ignored) {}
         }
+        int credentialId = record.credentialId != 0 ? record.credentialId : cache.getCredentialId();
+        String bleMac = !record.bleMac.isEmpty() ? record.bleMac : cache.getBleMac();
         cache.saveDoorLock(resolvedDeviceId, bleMac, credential, credentialId, projectId, appId);
         cache.updateTimestamp();
         return credential;
     }
 
     private CredentialRecord fetchAccommodationRecord(String serverUrl, int projectId, int appId,
-                                                       boolean fastCallTimeout) throws Exception {
+                                                       boolean fastCallTimeout,
+                                                       String preferredDeviceId) throws Exception {
         try {
             HttpUrl httpUrl = HttpUrl.parse(serverUrl + "/webapi/v1/student/accommodation/details");
             if (httpUrl == null) return CredentialRecord.EMPTY;
@@ -477,7 +486,7 @@ public class CredentialApi {
                 .addQueryParameter("identitycode", cache.getIdentityCode());
 
             return parseCredentialRecord(
-                executeBusinessGetData(urlBuilder, projectId, appId, fastCallTimeout), "");
+                executeBusinessGetData(urlBuilder, projectId, appId, fastCallTimeout), preferredDeviceId);
         } catch (Exception e) {
             if (isApiSignError(e)) throw e;
             Log.w(TAG, "Failed to fetch accommodation details", e);
@@ -599,8 +608,9 @@ public class CredentialApi {
 
     /** Blocking project lookup; resolved ids are persisted for later requests. */
     public int[] fetchProjectIdsSync(int deviceId) throws Exception {
+        long sessionRevision = cache.getSessionRevision();
         int[] ids = fetchProjectIdsByDeviceIdSync(deviceId);
-        persistProjectIds(ids[0], ids[1]);
+        persistProjectIds(ids[0], ids[1], sessionRevision);
         return ids;
     }
 
@@ -697,14 +707,16 @@ public class CredentialApi {
     private int[] resolveProjectIdsForDevice(int deviceId, int projectId, int appId) {
         int resolvedProjectId = projectId;
         int resolvedAppId = appId;
+        long sessionRevision = cache.getSessionRevision();
 
         if (deviceId > 0 && shouldLookupProjectIds(projectId, appId)) {
             try {
                 int[] ids = fetchProjectIdsByDeviceIdSync(deviceId);
                 if (ids[0] > 0) resolvedProjectId = ids[0];
                 if (ids[1] > 0) resolvedAppId = ids[1];
-                persistProjectIds(resolvedProjectId, resolvedAppId);
-                if (resolvedProjectId > 0 && resolvedAppId > 0) {
+                persistProjectIds(resolvedProjectId, resolvedAppId, sessionRevision);
+                if (resolvedProjectId > 0 && resolvedAppId > 0
+                        && cache.isSessionRevision(sessionRevision) && cache.hasSession()) {
                     // A successful lookup settles the defaults question: for deployments
                     // whose real ids equal the built-in ones, later operations must not
                     // repeat the round-trip (it runs while door-lock sessions are open).
@@ -744,8 +756,9 @@ public class CredentialApi {
         };
     }
 
-    private void persistProjectIds(int projectId, int appId) {
+    private void persistProjectIds(int projectId, int appId, long sessionRevision) {
         if (projectId <= 0 && appId <= 0) return;
+        if (!cache.isSessionRevision(sessionRevision) || !cache.hasSession()) return;
 
         int cachedProjectId = cache.getProjectId();
         int cachedAppId = cache.getAppId();
@@ -753,9 +766,7 @@ public class CredentialApi {
         int nextAppId = appId > 0 ? appId : cachedAppId;
         if (nextProjectId == cachedProjectId && nextAppId == cachedAppId) return;
 
-        cache.saveSession(cache.getPhone(), cache.getPassword(), cache.getUserId(),
-            cache.getIdentityCode(), cache.getPlatformToken(), cache.getSessionSecret(),
-            cache.getServerUrl(), nextProjectId, nextAppId);
+        cache.saveProjectIds(nextProjectId, nextAppId);
     }
 
     public void startBleActivation(int deviceId, String credentialId, int projectId, int appId,
