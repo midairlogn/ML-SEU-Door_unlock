@@ -65,11 +65,6 @@
                 <data android:host="uc-zhuli.whxinna.com" android:scheme="https"/>
                 <data android:host="uc-zhuli.whxinna.com" android:scheme="http"/>
             </intent-filter>
-            <!-- Last-resort fallback in case NDEF dispatch fails for the lock tag. -->
-            <intent-filter>
-                <action android:name="android.nfc.action.TAG_DISCOVERED"/>
-                <category android:name="android.intent.category.DEFAULT"/>
-            </intent-filter>
         </activity>
 
     </application>
