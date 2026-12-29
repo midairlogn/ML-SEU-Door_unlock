@@ -50,6 +50,7 @@ public class NfcUnlockManager {
      */
     public static final String MSG_TAG_NOT_A_DOOR_LOCK = "zl_msg_tag_not_a_door_lock";
 
+    private static final String DOOR_URI_HOST = "uc-zhuli.whxinna.com";
     private static final int USER_DATA_START_PAGE = 4;
     private static final int DEFAULT_USER_BYTES = 144;
     private static final int PAGE_SIZE = 4;
@@ -373,7 +374,17 @@ public class NfcUnlockManager {
             nfcA.setTimeout(NfcOpenPolicy.commandTimeoutMs(source, 0));
             abortIfSuperseded(opId);
 
-            deviceId = preParsedDeviceId != 0 ? preParsedDeviceId : readDeviceIdFromTag(nfcA);
+            if (preParsedDeviceId != 0) {
+                deviceId = preParsedDeviceId;
+            } else {
+                try {
+                    deviceId = readDeviceIdFromTag(nfcA);
+                } catch (IllegalStateException | android.nfc.FormatException e) {
+                    Log.d(TAG, "Tag does not expose readable door-lock NDEF: " + e.getMessage());
+                    deliverError(opId, opFinished, MSG_TAG_NOT_A_DOOR_LOCK);
+                    return new AttemptResult(true, 0);
+                }
+            }
             abortIfSuperseded(opId);
 
             if (deviceId == 0) {
@@ -629,7 +640,16 @@ public class NfcUnlockManager {
         return 0;
     }
 
+    static boolean isDoorLockUri(String scheme, String host) {
+        if (scheme == null || host == null) return false;
+        boolean validScheme = "http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme);
+        return validScheme && DOOR_URI_HOST.equalsIgnoreCase(host);
+    }
+
     private static int parseDoorUriDeviceId(Uri uri) {
+        if (uri == null || !isDoorLockUri(uri.getScheme(), uri.getHost())) {
+            return 0;
+        }
         String value = uri.getQueryParameter("d");
         if (value == null || value.isEmpty()) {
             value = uri.getQueryParameter("device_id");
