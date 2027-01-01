@@ -70,14 +70,14 @@ public class SettingsActivity extends AppCompatActivity {
 
         TextView tvVersion = findViewById(R.id.tvVersion);
         tvVersion.setMovementMethod(LinkMovementMethod.getInstance());
-        String versionName = "1.0.0";
+        String versionName = "0.0.0";
         try {
             versionName = BuildConfig.VERSION_NAME;
         } catch (Exception e) {
             // Use default
         }
         String infoText = "Version: v" + versionName + " | Author: <a href=\"https://github.com/midairlogn\">Midairlogn</a><br>" +
-                "<a href=\"https://github.com/midairlogn/ML-SEU-Door_unlock\">ML-SEU-Door_unlock</a> \u00A9 2026 | GPLv3 LICENSE";
+                "<a href=\"https://github.com/midairlogn/ML-SEU-Door_unlock\">ML-SEU-Door_unlock</a> \u00A9 2026-2027<br>GPLv3 LICENSE";
         tvVersion.setText(Html.fromHtml(infoText, Html.FROM_HTML_MODE_LEGACY));
     }
 

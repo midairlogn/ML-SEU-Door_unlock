@@ -164,13 +164,13 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:gravity="center"
+        android:text="@string/default_app_info"
         android:textAppearance="@style/TextAppearance.Material3.BodySmall"
         android:textColor="@color/on_surface_variant"
         android:lineSpacingExtra="2dp"
         android:paddingStart="16dp"
         android:paddingEnd="16dp"
         android:paddingTop="8dp"
-        android:paddingBottom="8dp"
-        tools:text="Version v1.4.2 | Author: Midairlogn"/>
+        android:paddingBottom="8dp"/>
 
 </LinearLayout>

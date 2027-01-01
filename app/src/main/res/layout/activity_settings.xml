@@ -229,10 +229,10 @@
                         android:layout_height="wrap_content"
                         android:layout_marginTop="8dp"
                         android:gravity="center"
+                        android:text="@string/default_app_info"
                         android:textAppearance="@style/TextAppearance.Material3.BodySmall"
                         android:textColor="@color/on_surface_variant"
-                        android:lineSpacingExtra="4dp"
-                        tools:text="Version v1.3.0 | Author: Midairlogn"/>
+                        android:lineSpacingExtra="4dp"/>
 
                 </LinearLayout>
 
